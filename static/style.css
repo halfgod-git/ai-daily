@@ -611,7 +611,7 @@ body.no-scroll { overflow: hidden; }
 }
 .read-toggle:disabled { opacity: 0.55; cursor: default; }
 /* 只读静态站点：标签只作展示，点开编辑的交互只保留在本机版。 */
-.static-site .item-tags .tag-chip { cursor: default; }
+.static-site .item-tags .tag-chip { cursor: default; pointer-events: none; }
 .static-site .item-tags .tag-chip:hover {
   border-color: var(--tag-tint-border, var(--border-1));
   color: var(--tag-tint-text, var(--text-secondary));
