@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>AI 日报</title>
+<meta name="description" content="每日 AI 行业日报与每周热门动态周报：国内动态、国外动态、主线观察与信息源。" />
+<meta name="color-scheme" content="light dark" />
+<meta name="robots" content="noindex, nofollow" />
+<script>window.AI_REPORT3_STATIC = true;</script>
+<meta name="theme-color" content="#ffffff" id="metaTheme" />
+<script src="static/prefs.js"></script>
+<link rel="stylesheet" href="static/style.css" />
+<link rel="icon" href="static/favicon.svg" type="image/svg+xml" />
+</head>
+<body>
+<a class="skip-link" href="#main">跳到正文</a>
+
+<header class="topbar">
+  <div class="topbar-left">
+    <button class="icon-btn" id="btnSidebar" type="button" aria-label="切换日报列表" aria-expanded="true" aria-controls="sidebar">
+      <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5h14M3 10h14M3 15h14"/></svg>
+    </button>
+    <a class="brand" href="#/" aria-label="AI 日报首页">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 20 20"><path d="M4.5 2.5h7l4 4v11h-11z"/><path d="M11.5 2.5v4h4M7 11h6M7 13.8h4"/></svg>
+      </span>
+      <span class="brand-title">AI 日报</span>
+    </a>
+    <span class="topbar-context" id="topbarContext"></span>
+  </div>
+  <div class="topbar-actions">
+    <button class="icon-btn" id="btnSearch" type="button" aria-label="搜索日报（快捷键 /）" title="搜索（/）">
+      <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="5"/><path d="m13 13 4 4"/></svg>
+    </button>
+    <button class="icon-btn" id="btnTheme" type="button" aria-label="切换深浅色" title="切换深浅色">
+      <svg class="icon-sun" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="3.2"/><path d="M10 2.2v1.6M10 16.2v1.6M2.2 10h1.6M16.2 10h1.6M4.5 4.5l1.1 1.1M14.4 14.4l1.1 1.1M15.5 4.5l-1.1 1.1M5.6 14.4l-1.1 1.1"/></svg>
+      <svg class="icon-moon" viewBox="0 0 20 20" aria-hidden="true"><path d="M16 12.3A6.6 6.6 0 0 1 7.7 4a6.7 6.7 0 1 0 8.3 8.3z"/></svg>
+    </button>
+  </div>
+</header>
+
+<div class="layout" id="layout">
+  <aside class="sidebar" id="sidebar" aria-label="日报档案">
+    <div class="sidebar-head">
+      <div class="sidebar-heading">
+        <span class="sidebar-title" id="sidebarTitle">日报档案</span>
+        <span class="sidebar-count" id="sidebarCount"></span>
+      </div>
+      <button class="icon-btn small" id="btnRefresh" type="button" title="刷新列表" aria-label="刷新列表">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M16 6.5V3.5m0 0h-3m3 0-2.2 2.2A6.2 6.2 0 1 0 16.1 12"/></svg>
+      </button>
+    </div>
+    <div class="scope-switch" role="tablist" aria-label="内容类型">
+      <a class="scope-tab" id="tabDaily" href="#/" role="tab">日报</a>
+      <a class="scope-tab" id="tabWeekly" href="#/weekly" role="tab">周报</a>
+    </div>
+    <div class="search-wrap">
+      <svg class="search-icon" viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="5"/><path d="m13 13 4 4"/></svg>
+      <input id="sidebarFilter" class="sidebar-search" type="search" placeholder="筛选日期或标题…" autocomplete="off" spellcheck="false" aria-label="筛选当前列表" />
+      <button id="sidebarFilterClear" class="search-clear" type="button" aria-label="清除筛选" hidden>×</button>
+    </div>
+    <nav class="issue-list" id="issueList" aria-label="全部档案"></nav>
+    <div class="sidebar-foot">
+      <div class="sidebar-links">
+        <a href="#/archive">全部日报</a><span aria-hidden="true">·</span><a href="#/weeklies">全部周报</a><span aria-hidden="true">·</span><a href="#/tags">标签</a><span aria-hidden="true">·</span><a href="#/feedback">反馈</a><span aria-hidden="true">·</span><a href="#/about">关于</a>
+      </div>
+      <span class="sidebar-status" id="sidebarStatus">正在载入…</span>
+    </div>
+  </aside>
+  <div class="backdrop" id="backdrop" hidden></div>
+
+  <main class="main" id="main" tabindex="-1"></main>
+</div>
+
+<div class="search-modal" id="searchModal" hidden>
+  <div class="modal-backdrop" data-close-search></div>
+  <div class="search-panel" role="dialog" aria-modal="true" aria-labelledby="searchTitle">
+    <h2 class="visually-hidden" id="searchTitle">搜索日报</h2>
+    <div class="search-field">
+      <svg class="search-icon" viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="5"/><path d="m13 13 4 4"/></svg>
+      <input id="searchInput" type="search" placeholder="搜索日报与周报的标题、正文、信息源…" autocomplete="off" spellcheck="false" aria-label="搜索关键词" />
+      <button class="search-close" type="button" data-close-search>ESC</button>
+    </div>
+    <div class="search-results" id="searchResults" aria-live="polite"></div>
+  </div>
+</div>
+
+<button class="to-top" id="toTop" type="button" aria-label="回到顶部" title="回到顶部">
+  <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 16V5M5 10l5-5 5 5"/></svg>
+</button>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script src="static/static-api.js"></script>
+<script src="static/app.js" defer></script>
+</body>
+</html>
