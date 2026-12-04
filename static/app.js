@@ -168,6 +168,7 @@
   }
 
   function readDotHTML(cls, date, kind) {
+    if (STATIC_SITE) return "";
     var read = isRead(date, kind);
     return '<span class="' + cls + (read ? " is-read" : "") + '" aria-hidden="true"></span>' +
       (read ? "" : '<span class="visually-hidden">未读</span>');
@@ -178,6 +179,7 @@
   }
 
   function readToggleHTML(date, kind) {
+    if (STATIC_SITE) return "";
     var read = isRead(date, kind);
     var hint = readHint(read);
     return (
@@ -585,12 +587,14 @@
     }
     var tagEdit = e.target.closest(".tag-edit");
     if (tagEdit) {
+      if (STATIC_SITE) return;
       var tagRow = tagEdit.closest(".item-tags");
       if (tagRow) toggleTagEditor(tagRow);
       return;
     }
     var displayChip = e.target.closest(".item-tags .tag-chip");
     if (displayChip) {
+      if (STATIC_SITE) return;
       var chipRow = displayChip.closest(".item-tags");
       if (chipRow) toggleTagEditor(chipRow);
       return;
@@ -1987,7 +1991,7 @@
         : "",
       local
         ? "<li>每期文末的「标为已读 / 已读」可切换已读状态；未读的期在左侧档案和「全部日报」页显示蓝色圆点。状态保存在服务端，刷新与换浏览器都会保留，默认未读。</li>"
-        : "<li>每期文末的「标为已读 / 已读」可切换已读状态；未读的期在左侧档案和「全部日报」页显示蓝色圆点。状态只保存在当前浏览器，换设备不会同步，默认未读。</li>",
+        : "",
       "<li>支持打印 / 存 PDF，会自动隐藏导航与按钮。</li>"
     ].join("");
     return (
@@ -1996,7 +2000,7 @@
       "<p>" + intro + "</p>" +
       (local
         ? ""
-        : '<p class="about-note">只读站点不提供反馈、标签编辑与反馈汇总，页面上也不显示这些入口。</p>') +
+        : '<p class="about-note">只读站点不提供反馈、标签编辑、已读标记与反馈汇总，页面上也不显示这些入口。</p>') +
       "<h2>周报（每周六）</h2>" +
       "<p>" + weekly + "</p>" +
       "<h2>每天 07:00 的生成流程</h2>" +
@@ -2643,6 +2647,7 @@
 
     initTheme();
     if (STATIC_SITE) {
+      document.documentElement.classList.add("static-site");
       var links = $(".sidebar-links");
       if (links) {
         links.innerHTML =

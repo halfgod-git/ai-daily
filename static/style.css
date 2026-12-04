@@ -610,6 +610,12 @@ body.no-scroll { overflow: hidden; }
   background: var(--accent-soft);
 }
 .read-toggle:disabled { opacity: 0.55; cursor: default; }
+/* 只读静态站点：标签只作展示，点开编辑的交互只保留在本机版。 */
+.static-site .item-tags .tag-chip { cursor: default; }
+.static-site .item-tags .tag-chip:hover {
+  border-color: var(--tag-tint-border, var(--border-1));
+  color: var(--tag-tint-text, var(--text-secondary));
+}
 .doc-footer .nav-group a { white-space: nowrap; }
 .doc-footnote {
   margin: 18px 0 0;
