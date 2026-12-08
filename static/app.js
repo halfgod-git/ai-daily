@@ -1746,7 +1746,7 @@
       "</footer>" +
       '<p class="doc-footnote">' + (weekly ? "每周六由 dsh 独立检索整理" : "每日 07:00 由 dsh 整理") +
       ' · Markdown 为唯一底稿 · 共 ' + d.itemCount + (weekly ? " 条热点" : " 条") +
-      (!weekly && headlineCount ? " · 重磅 " + headlineCount + " 条" : "") + "</p>"
+      (headlineCount ? " · 重磅 " + headlineCount + " 条" : "") + "</p>"
     );
   }
 
