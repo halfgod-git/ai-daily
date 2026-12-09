@@ -45,6 +45,7 @@
     sidebarScope: "daily",
     feedback: [],
     feedbackMap: {},
+    usefulMap: {},
     feedbackSummary: null,
     feedbackSummaryAt: 0,
     feedbackType: "all",
@@ -63,7 +64,9 @@
     listSeq: 0,
     searchSeq: 0,
     searchTimer: 0,
-    renderSeq: 0
+    renderSeq: 0,
+    tagFilter: { include: [], exclude: [] },
+    scrollTimer: 0
   };
 
   var els = {};
@@ -86,6 +89,236 @@
   }
   function toggleTheme() {
     applyTheme(state.theme === "dark" ? "light" : "dark", true);
+  }
+
+  /* ------------------------------------------------------------ reading prefs */
+  var TAG_FILTER_KEY = "ai-report3-tag-filter-v1";
+
+  function loadTagFilter() {
+    try {
+      var raw = localStorage.getItem(TAG_FILTER_KEY);
+      if (!raw) return;
+      var obj = JSON.parse(raw) || {};
+      state.tagFilter.include = Array.isArray(obj.include) ? obj.include.map(String).filter(Boolean) : [];
+      state.tagFilter.exclude = Array.isArray(obj.exclude) ? obj.exclude.map(String).filter(Boolean) : [];
+    } catch (e) { /* ignore */ }
+  }
+
+  function saveTagFilter() {
+    try {
+      localStorage.setItem(TAG_FILTER_KEY, JSON.stringify(state.tagFilter));
+    } catch (e) { /* ignore */ }
+  }
+
+  function tagFilterOn() {
+    return state.tagFilter.include.length > 0 || state.tagFilter.exclude.length > 0;
+  }
+
+  function tagFilterMode(name) {
+    if (state.tagFilter.include.indexOf(name) >= 0) return "include";
+    if (state.tagFilter.exclude.indexOf(name) >= 0) return "exclude";
+    return "";
+  }
+
+  function setTagFilterMode(name, mode) {
+    var include = state.tagFilter.include.filter(function (t) { return t !== name; });
+    var exclude = state.tagFilter.exclude.filter(function (t) { return t !== name; });
+    if (mode === "include") include.push(name);
+    if (mode === "exclude") exclude.push(name);
+    state.tagFilter = { include: include, exclude: exclude };
+    saveTagFilter();
+    applyTagFilter();
+  }
+
+  function clearTagFilter() {
+    state.tagFilter = { include: [], exclude: [] };
+    saveTagFilter();
+    applyTagFilter();
+  }
+
+  function publicBase() {
+    var meta = document.querySelector('meta[name="report-public-base"]');
+    var raw = (meta && meta.getAttribute("content")) || window.AI_REPORT3_PUBLIC_BASE || "";
+    return String(raw || "").trim();
+  }
+
+  function scrollStoreKey(kind, date) {
+    return "ai-report3-scroll-" + kind + "-" + date;
+  }
+
+  function saveReadingPosition() {
+    var view = state.route.view;
+    if (view !== "report" && view !== "weekly") return;
+    var doc = view === "weekly" ? state.weekly : state.report;
+    if (!doc || doc.date !== state.route.date) return;
+    var key = scrollStoreKey(view === "weekly" ? "weekly" : "daily", doc.date);
+    var y = Math.round(window.scrollY || window.pageYOffset || 0);
+    try {
+      if (y > 80) localStorage.setItem(key, String(y));
+      else localStorage.removeItem(key);
+    } catch (e) { /* ignore */ }
+  }
+
+  function restoreReadingPosition(kind, date) {
+    var y = 0;
+    try { y = Number(localStorage.getItem(scrollStoreKey(kind, date)) || 0); } catch (e) { y = 0; }
+    if (y > 120) {
+      window.scrollTo(0, y);
+      updateProgress();
+    }
+  }
+
+  function updateProgress() {
+    var bar = els.readingProgress;
+    if (!bar) return;
+    var view = state.route.view;
+    if (view !== "report" && view !== "weekly") {
+      bar.hidden = true;
+      return;
+    }
+    bar.hidden = false;
+    var total = document.documentElement.scrollHeight - window.innerHeight;
+    var pct = total > 0 ? Math.min(100, Math.max(0, (window.scrollY / total) * 100)) : 0;
+    bar.style.setProperty("--reading-progress", pct.toFixed(1) + "%");
+  }
+
+  /* ------------------------------------------------------------ tag filter */
+  var TAGGED_SECTION_KINDS = { domestic: 1, international: 1, generic: 1, hotspots: 1, headlines: 1 };
+
+  function issueTags(d) {
+    var counts = {};
+    var order = [];
+    (d.sections || []).forEach(function (s) {
+      if (!TAGGED_SECTION_KINDS[s.kind]) return;
+      (s.items || []).forEach(function (it) {
+        (it.tags || []).forEach(function (raw) {
+          var t = String(raw || "").trim();
+          if (!t) return;
+          if (!counts[t]) { counts[t] = 0; order.push(t); }
+          counts[t] += 1;
+        });
+      });
+    });
+    state.tagFilter.include.concat(state.tagFilter.exclude).forEach(function (t) {
+      if (!counts[t]) { counts[t] = 0; order.push(t); }
+    });
+    return order.map(function (name) {
+      return { name: name, count: counts[name] };
+    }).sort(function (a, b) {
+      if (b.count !== a.count) return b.count - a.count;
+      return a.name.localeCompare(b.name, "zh");
+    });
+  }
+
+  function tagRowHTML(tag) {
+    var mode = tagFilterMode(tag.name);
+    return (
+      '<div class="tf-row" data-tag="' + esc(tag.name) + '">' +
+      '<span class="tf-name">' + esc(tag.name) +
+      (tag.count ? '<i>' + tag.count + "</i>" : '<i class="zero">0</i>') + "</span>" +
+      '<span class="tf-seg">' +
+      '<button type="button" class="tf-btn inc' + (mode === "include" ? " is-on" : "") + '"' +
+      ' data-tf-mode="include" aria-pressed="' + (mode === "include" ? "true" : "false") + '">只看</button>' +
+      '<button type="button" class="tf-btn exc' + (mode === "exclude" ? " is-on" : "") + '"' +
+      ' data-tf-mode="exclude" aria-pressed="' + (mode === "exclude" ? "true" : "false") + '">排除</button>' +
+      "</span></div>"
+    );
+  }
+
+  function tagFilterSheetHTML(tags) {
+    return (
+      '<div class="tf-sheet" id="tagFilterSheet" hidden>' +
+      '<div class="tf-backdrop" data-tf-close></div>' +
+      '<div class="tf-panel" role="dialog" aria-modal="true" aria-labelledby="tfTitle">' +
+      '<div class="tf-head"><strong id="tfTitle">标签筛选</strong>' +
+      '<button type="button" class="tf-close" data-tf-close aria-label="关闭">×</button></div>' +
+      '<p class="tf-hint">「只看」只显示含该标签的条目；「排除」隐藏含该标签的条目。设置会记住，日报与周报通用。</p>' +
+      '<div class="tf-list">' + (tags.length ? tags.map(tagRowHTML).join("") : '<p class="tf-empty">这一期还没有标签。</p>') + "</div>" +
+      '<div class="tf-foot"><button type="button" class="tf-clear-all" data-tf-clear>清除全部</button>' +
+      '<button type="button" class="btn primary" data-tf-close>完成</button></div>' +
+      "</div></div>"
+    );
+  }
+
+  function tagFilterBarHTML(d) {
+    var tags = issueTags(d);
+    if (!tags.length) return "";
+    return (
+      '<div class="tag-filter-bar" id="tagFilterBar">' +
+      '<button type="button" class="tf-open" data-tf-open aria-haspopup="dialog">' +
+      '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5h14M6 10h8M8.5 15h3"/></svg>标签筛选</button>' +
+      '<span class="tf-stat" id="tfStat"></span>' +
+      '<button type="button" class="tf-bar-clear" data-tf-clear hidden>清除</button>' +
+      "</div>" + tagFilterSheetHTML(tags)
+    );
+  }
+
+  function itemVisibleByTags(tags) {
+    var include = state.tagFilter.include;
+    var exclude = state.tagFilter.exclude;
+    var names = tags || [];
+    var i;
+    for (i = 0; i < exclude.length; i += 1) {
+      if (names.indexOf(exclude[i]) >= 0) return false;
+    }
+    if (!include.length) return true;
+    for (i = 0; i < include.length; i += 1) {
+      if (names.indexOf(include[i]) >= 0) return true;
+    }
+    return false;
+  }
+
+  function applyTagFilter() {
+    var doc = currentDoc();
+    if (!doc) return;
+    if (!$("#tagFilterBar")) return;
+    var blocks = $$("#docBody .item-block");
+    var shown = 0;
+    blocks.forEach(function (el) {
+      var tags = [];
+      try { tags = JSON.parse(el.getAttribute("data-tags") || "[]"); } catch (e) { tags = []; }
+      var show = itemVisibleByTags(tags);
+      el.style.display = show ? "" : "none";
+      if (show) shown += 1;
+    });
+    $$("#docBody section.sec").forEach(function (sec) {
+      var items = $$(".item-block", sec);
+      if (!items.length) return;
+      var any = items.some(function (el) { return el.style.display !== "none"; });
+      sec.style.display = any ? "" : "none";
+    });
+    var stat = $("#tfStat");
+    if (stat) {
+      if (!tagFilterOn()) stat.textContent = "全部 " + blocks.length + " 条";
+      else if (!shown) stat.textContent = "没有匹配条目，点「清除」恢复";
+      else stat.textContent = "显示 " + shown + " / " + blocks.length + " 条";
+    }
+    var bar = $("#tagFilterBar");
+    if (bar) bar.classList.toggle("is-active", tagFilterOn());
+    var clear = $("#tagFilterBar [data-tf-clear]");
+    if (clear) clear.hidden = !tagFilterOn();
+    $$("#tagFilterSheet .tf-row").forEach(function (row) {
+      var mode = tagFilterMode(row.getAttribute("data-tag"));
+      $$(".tf-btn", row).forEach(function (btn) {
+        var on = btn.getAttribute("data-tf-mode") === mode;
+        btn.classList.toggle("is-on", on);
+        btn.setAttribute("aria-pressed", on ? "true" : "false");
+      });
+    });
+  }
+
+  function openTagFilterSheet() {
+    var sheet = $("#tagFilterSheet");
+    if (!sheet) return;
+    sheet.hidden = false;
+    document.body.classList.add("tf-sheet-open");
+  }
+
+  function closeTagFilterSheet() {
+    var sheet = $("#tagFilterSheet");
+    if (!sheet) return;
+    sheet.hidden = true;
+    document.body.classList.remove("tf-sheet-open");
   }
 
   /* ------------------------------------------------------------ data */
@@ -299,22 +532,36 @@
     '<path d="M17 14V2"/>' +
     '<path d="M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22a3.13 3.13 0 0 1-3-3.88Z"/>' +
     "</svg>";
+  var THUMB_UP_SVG =
+    '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" ' +
+    'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">' +
+    '<path d="M7 10v12"/>' +
+    '<path d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z"/>' +
+    "</svg>";
 
   function syncFeedbackMap() {
     var map = {};
+    var useful = {};
     (state.feedback || []).forEach(function (f) {
-      if (f && f.itemId) map[f.itemId] = f;
+      if (!f || !f.itemId) return;
+      if (f.type === "useful") useful[f.itemId] = f;
+      else map[f.itemId] = f;
     });
     state.feedbackMap = map;
+    state.usefulMap = useful;
   }
   function feedbackFor(itemId) {
     return (state.feedbackMap && state.feedbackMap[itemId]) || null;
+  }
+  function usefulFor(itemId) {
+    return (state.usefulMap && state.usefulMap[itemId]) || null;
   }
 
   function feedbackActionHTML(itemId, title, section) {
     if (STATIC_SITE) return "";
     if (!itemId) return "";
     var f = feedbackFor(itemId);
+    var u = usefulFor(itemId);
     var label = f ? "已标记不感兴趣，点击修改原因或撤销" : "不感兴趣";
     var tip = f
       ? "不感兴趣 · 已反馈" + (f.reason ? "：" + f.reason : "") + "（点击修改原因或撤销）"
@@ -322,6 +569,10 @@
     return (
       '<div class="item-actions" data-item-id="' + esc(itemId) + '" data-item-title="' + esc(title || "") +
       '" data-section="' + esc(section || "") + '">' +
+      '<button class="feedback-btn useful' + (u ? " done" : "") + '" type="button" data-act="useful" ' +
+      'aria-pressed="' + (u ? "true" : "false") + '" aria-label="这条有用" title="' +
+      esc(u ? "已标记有用，再点一次取消" : "这条有用：会作为正向偏好，让后续多写类似内容") + '">' +
+      THUMB_UP_SVG + "</button>" +
       '<button class="feedback-btn' + (f ? " done" : "") + '" type="button" data-act="feedback" ' +
       'aria-expanded="false" aria-label="' + esc(label) + '" title="' + esc(tip) + '">' +
       THUMB_DOWN_SVG + "</button>" +
@@ -378,6 +629,7 @@
       '<div class="feedback-form-foot">' +
       '<span class="feedback-error" id="suggestionError" role="alert"></span>' +
       '<span class="feedback-count" id="suggestionCount">0/' + SUGGESTION_MAX + "</span>" +
+      '<button class="btn ghost" id="suggestionMore" type="button" title="提交一条「想看更多类似本期」的正向建议">想看更多类似</button>' +
       '<button class="btn primary" id="suggestionSubmit" type="button">提交建议</button>' +
       "</div>" +
       '<p class="feedback-thanks" id="suggestionThanks" hidden>已收到建议，感谢！会用于优化后续' + label + "。</p>" +
@@ -419,7 +671,7 @@
 
   function pushFeedbackRecord(rec) {
     state.feedback = (state.feedback || []).filter(function (f) {
-      return !(f && f.itemId === rec.itemId);
+      return !(f && f.itemId === rec.itemId && f.type === rec.type);
     });
     state.feedback.push(rec);
     syncFeedbackMap();
@@ -512,7 +764,7 @@
       var data = await res.json().catch(function () { return {}; });
       if (!res.ok) throw new Error(data.error || "撤销失败（" + res.status + "）");
       state.feedback = (state.feedback || []).filter(function (f) {
-        return !(f && f.itemId === itemId);
+        return !(f && f.itemId === itemId && f.type === "not_interested");
       });
       syncFeedbackMap();
       clearTimeout(deleteConfirmTimer);
@@ -567,7 +819,103 @@
     }
   }
 
+  async function toggleUseful(row, btn) {
+    var doc = currentDoc();
+    var kind = currentKind();
+    if (!doc || !doc.date) {
+      toast("页面状态已变化，请刷新后重试");
+      return;
+    }
+    var itemId = row.getAttribute("data-item-id");
+    if (!itemId) return;
+    var has = !!usefulFor(itemId);
+    btn.disabled = true;
+    try {
+      var res = await fetch("/api/feedback", {
+        method: has ? "DELETE" : "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          type: "useful",
+          kind: kind,
+          date: doc.date,
+          itemId: itemId
+        })
+      });
+      var data = await res.json().catch(function () { return {}; });
+      if (!res.ok) throw new Error(data.error || "操作失败（" + res.status + "）");
+      if (has) {
+        state.feedback = (state.feedback || []).filter(function (f) {
+          return !(f && f.type === "useful" && f.itemId === itemId);
+        });
+        toast("已取消「有用」标记");
+      } else {
+        state.feedback = (state.feedback || []).concat([data.feedback]);
+        toast(kind === "weekly" ? "已记录，会用于优化后续周报" : "已记录，会用于优化后续日报");
+      }
+      syncFeedbackMap();
+      var u = usefulFor(itemId);
+      btn.classList.toggle("done", !!u);
+      btn.setAttribute("aria-pressed", u ? "true" : "false");
+      btn.title = u ? "已标记有用，再点一次取消" : "这条有用：会作为正向偏好，让后续多写类似内容";
+    } catch (err) {
+      toast((err && err.message) || "操作失败，请稍后重试");
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function submitMoreLike() {
+    var doc = currentDoc();
+    var kind = currentKind();
+    if (!doc || !doc.date) {
+      toast("页面状态已变化，请刷新后重试");
+      return;
+    }
+    var btn = $("#suggestionMore");
+    if (btn) btn.disabled = true;
+    try {
+      var res = await fetch("/api/feedback", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          type: "suggestion",
+          kind: kind,
+          date: doc.date,
+          reason: "想看更多类似本期的选题和写法"
+        })
+      });
+      var data = await res.json().catch(function () { return {}; });
+      if (!res.ok) throw new Error(data.error || "提交失败（" + res.status + "）");
+      var thanks = $("#suggestionThanks");
+      if (thanks) thanks.hidden = false;
+      toast("已记录：想看更多类似本期");
+    } catch (err) {
+      toast((err && err.message) || "提交失败，请稍后重试");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
   function onMainClick(e) {
+    var tfOpen = e.target.closest("[data-tf-open]");
+    if (tfOpen) {
+      openTagFilterSheet();
+      return;
+    }
+    if (e.target.closest("[data-tf-close]")) {
+      closeTagFilterSheet();
+      return;
+    }
+    var tfMode = e.target.closest("[data-tf-mode]");
+    if (tfMode) {
+      var tfRow = tfMode.closest("[data-tag]");
+      if (tfRow) setTagFilterMode(tfRow.getAttribute("data-tag"), tfMode.getAttribute("data-tf-mode"));
+      return;
+    }
+    if (e.target.closest("[data-tf-clear]")) {
+      clearTagFilter();
+      return;
+    }
     var fbTypeBtn = e.target.closest("[data-fb-type]");
     if (fbTypeBtn) {
       state.feedbackType = fbTypeBtn.dataset.fbType || "all";
@@ -678,6 +1026,10 @@
     if (feedbackBtn) {
       var row = feedbackBtn.closest(".item-actions");
       if (!row) return;
+      if (feedbackBtn.getAttribute("data-act") === "useful") {
+        toggleUseful(row, feedbackBtn);
+        return;
+      }
       var next = row.nextElementSibling;
       if (next && next.classList.contains("feedback-form")) closeFeedbackForm(row);
       else openFeedbackForm(row);
@@ -729,6 +1081,11 @@
     }
     if (e.target.closest("#suggestionSubmit")) {
       submitSuggestion();
+      return;
+    }
+    if (e.target.closest("#suggestionMore")) {
+      submitMoreLike();
+      return;
     }
   }
 
@@ -1384,7 +1741,9 @@
   }
 
   function fbTypeName(type) {
-    return type === "suggestion" ? "建议" : "不感兴趣";
+    if (type === "suggestion") return "建议";
+    if (type === "useful") return "有用";
+    return "不感兴趣";
   }
 
   function shortStamp(iso) {
@@ -1433,7 +1792,7 @@
   }
 
   function feedbackToolbarHTML() {
-    var typeDefs = [["all", "全部"], ["not_interested", "不感兴趣"], ["suggestion", "建议"]];
+    var typeDefs = [["all", "全部"], ["not_interested", "不感兴趣"], ["useful", "有用"], ["suggestion", "建议"]];
     var kindDefs = [["all", "全部"], ["daily", "日报"], ["weekly", "周报"]];
     var typeRow = typeDefs.map(function (d) {
       var count = d[0] === "all"
@@ -1465,17 +1824,18 @@
 
   function feedbackCardHTML(rec) {
     var kind = feedbackRecordKind(rec);
-    var type = rec.type === "suggestion" ? "suggestion" : "not_interested";
+    var type = rec.type === "suggestion" || rec.type === "useful" ? rec.type : "not_interested";
+    var badgeClass = type === "suggestion" ? "is-suggestion" : (type === "useful" ? "is-useful" : "is-ni");
     var head =
       '<div class="fb-card-head">' +
-      '<span class="fb-badge ' + (type === "suggestion" ? "is-suggestion" : "is-ni") + '">' +
+      '<span class="fb-badge ' + badgeClass + '">' +
       fbTypeName(type) + "</span>" +
       '<span class="fb-kind">' + fbKindName(kind) + "</span>" +
       '<span class="fb-date">' + esc(fbDateLabel(rec)) + "</span>" +
       "</div>";
-    var reason = '<p class="fb-reason">' + esc(rec.reason) + "</p>";
+    var reason = type === "useful" ? "" : '<p class="fb-reason">' + esc(rec.reason) + "</p>";
     var target = "";
-    if (type === "not_interested") {
+    if (type === "not_interested" || type === "useful") {
       var bits = [];
       if (rec.section) bits.push(rec.section);
       if (rec.number) bits.push("#" + rec.number);
@@ -1551,12 +1911,14 @@
       "<h1>反馈汇总</h1>" +
       '<p class="page-sub">这里汇总你写下的、会进入生成任务的反馈：它们会同步进 ' +
       "<code>反馈/偏好摘要.md</code>（日报）与 <code>反馈/周报偏好摘要.md</code>（周报），" +
-      "成为下一次选题与写法的依据。不感兴趣按条目去重、只保留最新原因；整期建议全部保留。" +
+      "成为下一次选题与写法的依据。「不感兴趣」与「有用」都按条目去重、只保留最新一条；整期建议全部保留。" +
       "要修改或撤销，请回到原条目操作。</p>" +
       '<div class="fb-stat-grid">' +
       fbStatCell("daily", "not_interested", daily.notInterested) +
+      fbStatCell("daily", "useful", daily.useful) +
       fbStatCell("daily", "suggestion", daily.suggestions) +
       fbStatCell("weekly", "not_interested", weekly.notInterested) +
+      fbStatCell("weekly", "useful", weekly.useful) +
       fbStatCell("weekly", "suggestion", weekly.suggestions) +
       "</div>" +
       '<p class="fb-meta">' + esc(meta) + "</p>" +
@@ -1634,6 +1996,11 @@
     return "<blockquote><p>" + lines.join("<br>") + "</p></blockquote>";
   }
 
+  function itemBlockHTML(it, inner) {
+    return '<div class="item-block" data-item-id="' + esc(it.id) + '" data-tags="' +
+      esc(JSON.stringify(it.tags || [])) + '">' + inner + "</div>";
+  }
+
   function sectionBlock(s, opts) {
     opts = opts || {};
     var interactive = opts.feedback !== false;
@@ -1647,7 +2014,7 @@
           out += '<blockquote class="obs"><p>观察：' + it.observation.html + "</p></blockquote>";
         }
         if (interactive) out += feedbackActionHTML(it.id, it.title, s.title);
-        return out;
+        return itemBlockHTML(it, out);
       }).join("\n");
       return "<h2>" + esc(s.title) + "</h2>\n" + items;
     }
@@ -1660,7 +2027,7 @@
           out += '<blockquote class="obs insight"><p>洞察：' + it.insight.html + "</p></blockquote>";
         }
         if (interactive) out += feedbackActionHTML(it.id, it.title, s.title);
-        return out;
+        return itemBlockHTML(it, out);
       }).join("\n");
       return '<h2 class="headlines-title">' + esc(s.title) + "</h2>\n" + hlItems;
     }
@@ -1699,6 +2066,7 @@
     var interactive = opts.feedback !== false;
     var html = "<h1>" + esc(d.title) + "</h1>";
     html += metaBlockquote(d);
+    html += tagFilterBarHTML(d);
 
     var hl = (d.sections || []).filter(function (s) { return s.kind === "highlights"; })[0];
     if (d.highlights && d.highlights.length) {
@@ -1713,7 +2081,9 @@
     (d.sections || []).forEach(function (s) {
       if (s.kind === "highlights") return;
       var block = sectionBlock(s, opts);
-      if (block) html += "\n<hr>\n" + block;
+      if (block) {
+        html += "\n<section class=\"sec\" data-sec=\"" + esc(s.kind) + "\">\n<hr>\n" + block + "\n</section>";
+      }
     });
 
     if (d.disclaimer) {
@@ -1976,12 +2346,17 @@
     var flowLast = local
       ? "<li>落盘到 <code>日报/AI日报_YYYY-MM-DD.md</code>，本页读取目录即时生效。</li>"
       : "<li>成稿后由发布脚本同步到静态站点，本页显示最近一次发布的内容。</li>";
+    var generation = local
+      ? "<h2>生成状态</h2><p>每日任务成稿后会写一条台账（自检结果、条数、耗时），下面显示最近记录与 7 天成败。</p>" +
+        '<div id="genStatus" class="gen-status">正在读取生成台账…</div>'
+      : "";
     var reading = [
       "<li>左侧「日报档案」可切换日期；手机上点左上角菜单展开。</li>",
       "<li>右上角搜索（快捷键 <code>/</code>）可跨全部历史日报检索标题、正文与信息源。</li>",
+      "<li>每期标题下方的「标签筛选」可按标签只看或排除条目；设置保存在本机，日报与周报通用。</li>",
       "<li>右上角切换深浅色；设置保存在本机浏览器。</li>",
       local
-        ? "<li>每条要点下方的拇指向下按钮表示「不感兴趣」，点开后填写原因（必填）；已反馈的条目点蓝色拇指进入修改表单，表单里的「撤销反馈」需二次确认才会删除这条反馈。文末还能提交整期建议；反馈会用于优化后续日报与周报。</li>"
+        ? "<li>每条要点有「有用」和「不感兴趣」两个按钮：点赞「有用」会作为正向偏好，让后续多写同类内容；拇指向下表示「不感兴趣」，需填写原因。已反馈的条目点蓝色拇指进入修改表单，表单里的「撤销反馈」需二次确认。文末还能提交整期建议或「想看更多类似」；反馈会用于优化后续日报与周报。</li>"
         : "",
       local
         ? "<li>每条要点可加标签：报告生成时整理者会先选预设标签；你在条目上新增的标签会自动进入预设列表。标签建议右侧的 × 可把不合适分类的标签从待选列表移除（也可在「标签管理」里增删、改名、恢复），用户删除的标签不会被整理任务自动加回。</li>"
@@ -2014,6 +2389,7 @@
       "<ul>" +
       reading +
       "</ul>" +
+      generation +
       "<h2>数据与边界</h2>" +
       "<p>内容整理自公开报道，涉及估值、并购、订单与监管调查的表述以官方公告或原始报道为准；标注「待确认」的事项尚无官方口径。相关事项存在变数，不构成投资建议。</p>" +
       "</div>"
@@ -2104,6 +2480,9 @@
     setContext(cnDate(d.date) + " · " + (d.weekday || ""));
     els.main.innerHTML = reportHTML(d);
     renderIssueList();
+    applyTagFilter();
+    restoreReadingPosition("daily", d.date);
+    updateProgress();
 
     var share = $("#btnShare");
     if (share) share.addEventListener("click", shareCurrent);
@@ -2147,6 +2526,9 @@
     setContext((d.weekLabel || cnDate(d.date)) + " · 周报");
     els.main.innerHTML = weeklyHTML(d);
     renderIssueList();
+    applyTagFilter();
+    restoreReadingPosition("weekly", d.date);
+    updateProgress();
 
     var share = $("#btnShare");
     if (share) share.addEventListener("click", shareCurrent);
@@ -2194,11 +2576,42 @@
     });
   }
 
+  async function loadGenerationStatus() {
+    var box = $("#genStatus");
+    if (!box) return;
+    try {
+      var res = await fetch("/api/generation?limit=10", { cache: "no-store" });
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      var data = await res.json();
+      var summary = data.summary || {};
+      var rows = data.log || [];
+      var head = '<p class="gen-sum">最近 ' + (summary.days || 7) + " 天：成功 " +
+        (summary.ok || 0) + " 次 · 失败 " + (summary.failed || 0) + " 次</p>";
+      var list = rows.length
+        ? rows.map(function (r) {
+          var ok = r.status === "ok";
+          var time = String(r.at || r.date || "").replace("T", " ").slice(0, 16);
+          return '<div class="gen-row">' +
+            '<span class="gen-badge ' + (ok ? "ok" : "bad") + '">' + (ok ? "通过" : "失败") + "</span>" +
+            '<span class="gen-kind">' + (r.kind === "weekly" ? "周报" : "日报") + "</span>" +
+            '<span class="gen-date">' + esc(r.date || "") + "</span>" +
+            '<span class="gen-items">' + (r.items != null ? r.items + " 条" : "") + "</span>" +
+            '<span class="gen-time">' + esc(time) + "</span>" +
+            "</div>";
+        }).join("")
+        : '<p class="gen-empty">还没有生成记录。日报任务会在下次成稿后写入 <code>状态/生成记录.jsonl</code>。</p>';
+      box.innerHTML = head + '<div class="gen-list">' + list + "</div>";
+    } catch (err) {
+      box.textContent = "生成台账暂不可读（不影响阅读）。";
+    }
+  }
+
   function renderAbout() {
     document.title = "关于 · AI 日报";
     setContext("关于");
     els.main.innerHTML = aboutHTML();
     renderIssueList();
+    if (!STATIC_SITE) loadGenerationStatus();
   }
 
   /* ------------------------------------------------------------ router */
@@ -2225,7 +2638,9 @@
       try { history.replaceState(null, "", "#/"); } catch (e) { /* ignore */ }
     }
     state.route = next;
+    closeTagFilterSheet();
     window.scrollTo(0, 0);
+    updateProgress();
 
     if (next.view === "archive") {
       state.pendingJump = null;
@@ -2507,15 +2922,23 @@
   }
   function shareCurrent() {
     var url = location.href;
+    var base = publicBase();
+    var publicUrl = "";
+    if (base && !STATIC_SITE) {
+      var hash = location.hash || "#/";
+      publicUrl = base.replace(/\/+$/, "") + "/" + hash;
+    }
+    var target = publicUrl || url;
+    var done = function () {
+      toast(publicUrl ? "已复制公开链接" : "链接已复制");
+    };
     if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(url).then(function () {
-        toast("链接已复制");
-      }, function () { fallbackCopy(url); });
+      navigator.clipboard.writeText(target).then(done, function () { fallbackCopy(target, publicUrl); });
     } else {
-      fallbackCopy(url);
+      fallbackCopy(target, publicUrl);
     }
   }
-  function fallbackCopy(text) {
+  function fallbackCopy(text, publicUrl) {
     var ta = document.createElement("textarea");
     ta.value = text;
     ta.setAttribute("readonly", "");
@@ -2523,7 +2946,7 @@
     ta.style.opacity = "0";
     document.body.appendChild(ta);
     ta.select();
-    try { document.execCommand("copy"); toast("链接已复制"); }
+    try { document.execCommand("copy"); toast(publicUrl ? "已复制公开链接" : "链接已复制"); }
     catch (e) { toast("复制失败，请手动复制地址栏"); }
     document.body.removeChild(ta);
   }
@@ -2532,6 +2955,8 @@
     var tag = (e.target && e.target.tagName || "").toLowerCase();
     var typing = tag === "input" || tag === "textarea" || (e.target && e.target.isContentEditable);
     if (e.key === "Escape") {
+      var sheet = $("#tagFilterSheet");
+      if (sheet && !sheet.hidden) { closeTagFilterSheet(); return; }
       if (!els.searchModal.hidden) { closeSearch(); return; }
       if (els.layout.classList.contains("sidebar-open")) { closeSidebar(); return; }
     }
@@ -2554,6 +2979,9 @@
 
   function onScroll() {
     els.toTop.classList.toggle("show", window.scrollY > 600);
+    updateProgress();
+    clearTimeout(state.scrollTimer);
+    state.scrollTimer = setTimeout(saveReadingPosition, 350);
   }
 
   /* ------------------------------------------------------------ init */
@@ -2644,8 +3072,10 @@
     els.searchResults = $("#searchResults");
     els.toast = $("#toast");
     els.toTop = $("#toTop");
+    els.readingProgress = $("#readingProgress");
 
     initTheme();
+    loadTagFilter();
     if (STATIC_SITE) {
       document.documentElement.classList.add("static-site");
       var links = $(".sidebar-links");
