@@ -2973,8 +2973,9 @@
       }
     }
     if (!el) return false;
+    // 定位到条目标题本身（h3 / li 都有 scroll-margin-top），避免只把正文顶到导航栏下面。
+    el.scrollIntoView({ behavior: smooth ? "smooth" : "auto", block: "start" });
     var target = el.closest(".item-block") || el;
-    target.scrollIntoView({ behavior: smooth ? "smooth" : "auto", block: "start" });
     target.classList.remove("search-hit");
     void target.offsetWidth;
     target.classList.add("search-hit");

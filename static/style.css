@@ -483,6 +483,7 @@ body.no-scroll { overflow: hidden; }
 .markdown :where(h1, h2, h3, h4, h5, h6) strong { font-weight: inherit; }
 .markdown :where(h1, h2, h3, h4, h5, h6) { scroll-margin-top: 72px; }
 .markdown li { scroll-margin-top: 72px; }
+.markdown .item-block { scroll-margin-top: 72px; }
 .markdown p { margin: 16px 0; }
 
 .markdown a {
