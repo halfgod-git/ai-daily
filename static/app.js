@@ -322,14 +322,23 @@
   }
 
   /* ------------------------------------------------------------ data */
+  function safeDecode(s) {
+    try { return decodeURIComponent(s); } catch (e) { return s; }
+  }
+
   function parseHash() {
     var h = (location.hash || "").replace(/^#\/?/, "");
     if (h === "archive" || h === "weeklies" || h === "about" || h === "tags" || h === "feedback") return { view: h, date: null };
-    var w = h.match(/^weekly(?:\/(\d{4}-\d{2}-\d{2}))?$/);
-    if (w) return { view: "weekly", date: w[1] || null };
-    var m = h.match(/^date\/(\d{4}-\d{2}-\d{2})$/);
-    if (m) return { view: "report", date: m[1] };
+    var w = h.match(/^weekly(?:\/(\d{4}-\d{2}-\d{2})(?:\/item\/([^/]+))?)?$/);
+    if (w) return { view: "weekly", date: w[1] || null, item: w[2] ? safeDecode(w[2]) : null };
+    var m = h.match(/^date\/(\d{4}-\d{2}-\d{2})(?:\/item\/([^/]+))?$/);
+    if (m) return { view: "report", date: m[1], item: m[2] ? safeDecode(m[2]) : null };
     return { view: "report", date: null };
+  }
+
+  function itemHash(kind, date, itemId) {
+    var base = kind === "weekly" ? "#/weekly/" : "#/date/";
+    return base + date + "/item/" + encodeURIComponent(itemId);
   }
 
   async function loadReports(force) {
@@ -538,6 +547,12 @@
     '<path d="M7 10v12"/>' +
     '<path d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z"/>' +
     "</svg>";
+  var SHARE_SVG =
+    '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" ' +
+    'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">' +
+    '<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/>' +
+    '<path d="m8.59 13.51 6.83 3.98M15.41 6.51 8.59 10.49"/>' +
+    "</svg>";
 
   function syncFeedbackMap() {
     var map = {};
@@ -557,9 +572,24 @@
     return (state.usefulMap && state.usefulMap[itemId]) || null;
   }
 
+  function shareButtonHTML() {
+    return (
+      '<button class="feedback-btn share-btn" type="button" data-act="share" ' +
+      'aria-label="复制这条的分享链接" title="复制这条的分享链接，别人打开会直达本条">' +
+      SHARE_SVG + "</button>"
+    );
+  }
+
   function feedbackActionHTML(itemId, title, section) {
-    if (STATIC_SITE) return "";
     if (!itemId) return "";
+    var share = shareButtonHTML();
+    var rowAttrs =
+      ' data-item-id="' + esc(itemId) + '" data-item-title="' + esc(title || "") +
+      '" data-section="' + esc(section || "") + '"';
+    if (STATIC_SITE) {
+      // 只读站点不显示反馈入口，但分享是阅读行为，仍然保留。
+      return '<div class="item-actions"' + rowAttrs + ">" + share + "</div>";
+    }
     var f = feedbackFor(itemId);
     var u = usefulFor(itemId);
     var label = f ? "已标记不感兴趣，点击修改原因或撤销" : "不感兴趣";
@@ -567,8 +597,7 @@
       ? "不感兴趣 · 已反馈" + (f.reason ? "：" + f.reason : "") + "（点击修改原因或撤销）"
       : "不感兴趣：写下原因，会用于调整后续选题";
     return (
-      '<div class="item-actions" data-item-id="' + esc(itemId) + '" data-item-title="' + esc(title || "") +
-      '" data-section="' + esc(section || "") + '">' +
+      '<div class="item-actions"' + rowAttrs + ">" +
       '<button class="feedback-btn useful' + (u ? " done" : "") + '" type="button" data-act="useful" ' +
       'aria-pressed="' + (u ? "true" : "false") + '" aria-label="这条有用" title="' +
       esc(u ? "已标记有用，再点一次取消" : "这条有用：会作为正向偏好，让后续多写类似内容") + '">' +
@@ -576,6 +605,7 @@
       '<button class="feedback-btn' + (f ? " done" : "") + '" type="button" data-act="feedback" ' +
       'aria-expanded="false" aria-label="' + esc(label) + '" title="' + esc(tip) + '">' +
       THUMB_DOWN_SVG + "</button>" +
+      share +
       "</div>"
     );
   }
@@ -1020,6 +1050,11 @@
     var readBtn = e.target.closest(".read-toggle");
     if (readBtn) {
       toggleRead(readBtn);
+      return;
+    }
+    var shareBtn = e.target.closest(".share-btn");
+    if (shareBtn) {
+      shareItem(shareBtn.closest(".item-actions"));
       return;
     }
     var feedbackBtn = e.target.closest(".feedback-btn");
@@ -2033,14 +2068,14 @@
     }
     if (s.kind === "trends") {
       var lis = (s.items || []).map(function (it) {
-        return "<li><p><strong>" + it.titleHtml + "</strong>" + (it.html ? " " + it.html : "") + "</p>" +
+        return '<li id="item-' + esc(it.id) + '"><p><strong>' + it.titleHtml + "</strong>" + (it.html ? " " + it.html : "") + "</p>" +
           (interactive ? feedbackActionHTML(it.id, it.title, s.title) : "") + "</li>";
       }).join("\n");
       return "<h2>" + esc(s.title) + "</h2>\n<ol>\n" + lis + "\n</ol>";
     }
     if (s.kind === "watchlist") {
       var wlis = (s.items || []).map(function (it) {
-        return "<li><p><strong>" + (it.date ? esc(it.date) + " · " : "") + it.titleHtml + "</strong>" +
+        return '<li id="item-' + esc(it.id) + '"><p><strong>' + (it.date ? esc(it.date) + " · " : "") + it.titleHtml + "</strong>" +
           (it.html ? " " + it.html : "") + "</p>" +
           (interactive ? feedbackActionHTML(it.id, it.title, s.title) : "") + "</li>";
       }).join("\n");
@@ -2072,7 +2107,7 @@
     if (d.highlights && d.highlights.length) {
       html += "\n<h2>" + esc(hl ? hl.title : (d.kind === "weekly" ? "本周速览" : "今日速览")) + "</h2>";
       html += "\n<ul>\n" + d.highlights.map(function (h) {
-        return "<li>" + h.fullHtml +
+        return '<li id="item-' + esc(h.id) + '">' + h.fullHtml +
           (interactive ? feedbackActionHTML(h.id, h.lead || String(h.plain || "").slice(0, 40), hl ? hl.title : "速览") : "") +
           "</li>";
       }).join("\n") + "\n</ul>";
@@ -2481,7 +2516,13 @@
     els.main.innerHTML = reportHTML(d);
     renderIssueList();
     applyTagFilter();
-    restoreReadingPosition("daily", d.date);
+    if (state.route.item) {
+      requestAnimationFrame(function () {
+        if (!jumpToItemId(state.route.item, false)) toast("这条内容可能已调整，已打开本期日报");
+      });
+    } else {
+      restoreReadingPosition("daily", d.date);
+    }
     updateProgress();
 
     var share = $("#btnShare");
@@ -2527,7 +2568,13 @@
     els.main.innerHTML = weeklyHTML(d);
     renderIssueList();
     applyTagFilter();
-    restoreReadingPosition("weekly", d.date);
+    if (state.route.item) {
+      requestAnimationFrame(function () {
+        if (!jumpToItemId(state.route.item, false)) toast("这条内容可能已调整，已打开本期周报");
+      });
+    } else {
+      restoreReadingPosition("weekly", d.date);
+    }
     updateProgress();
 
     var share = $("#btnShare");
@@ -2912,6 +2959,29 @@
     setTimeout(function () { target.classList.remove("search-hit"); }, 2200);
   }
 
+  // 分享深链落地：按条目 id 找锚点；老数据没有 id 时退回 item-block。
+  function jumpToItemId(itemId, smooth) {
+    if (!itemId) return false;
+    var el = document.getElementById("item-" + itemId);
+    if (!el) {
+      var nodes = $$(".markdown [data-item-id]");
+      for (var i = 0; i < nodes.length; i++) {
+        if (nodes[i].getAttribute("data-item-id") === itemId) {
+          el = nodes[i].closest(".item-block") || nodes[i];
+          break;
+        }
+      }
+    }
+    if (!el) return false;
+    var target = el.closest(".item-block") || el;
+    target.scrollIntoView({ behavior: smooth ? "smooth" : "auto", block: "start" });
+    target.classList.remove("search-hit");
+    void target.offsetWidth;
+    target.classList.add("search-hit");
+    setTimeout(function () { target.classList.remove("search-hit"); }, 2200);
+    return true;
+  }
+
   /* ------------------------------------------------------------ misc */
   var toastTimer = 0;
   function toast(msg) {
@@ -2921,24 +2991,36 @@
     toastTimer = setTimeout(function () { els.toast.classList.remove("show"); }, 2000);
   }
   function shareCurrent() {
-    var url = location.href;
-    var base = publicBase();
-    var publicUrl = "";
-    if (base && !STATIC_SITE) {
-      var hash = location.hash || "#/";
-      publicUrl = base.replace(/\/+$/, "") + "/" + hash;
+    // 文末「复制链接」始终复制本期链接；条目深链由每条右侧的分享按钮负责。
+    var hash = (location.hash || "#/").replace(/\/item\/[^/]+$/, "");
+    var base = publicBase().replace(/\/+$/, "");
+    if (base) copyText(base + "/" + hash, "已复制公开链接");
+    else copyText(location.origin + location.pathname + hash, "链接已复制");
+  }
+
+  // 单条分享：日期 + 条目 id 组成的深链，静态站与本地服务都指向 GitHub Pages。
+  function shareItem(row) {
+    var itemId = row && row.dataset ? row.dataset.itemId : "";
+    var doc = currentDoc();
+    if (!itemId || !doc || !doc.date) {
+      toast("页面状态已变化，请刷新后重试");
+      return;
     }
-    var target = publicUrl || url;
-    var done = function () {
-      toast(publicUrl ? "已复制公开链接" : "链接已复制");
-    };
+    var base = publicBase().replace(/\/+$/, "");
+    var hash = itemHash(currentKind(), doc.date, itemId);
+    var target = base ? base + "/" + hash : location.href.replace(/#.*$/, "") + hash;
+    copyText(target, "已复制本条分享链接");
+  }
+
+  function copyText(text, okMsg) {
     if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(target).then(done, function () { fallbackCopy(target, publicUrl); });
+      navigator.clipboard.writeText(text).then(function () { toast(okMsg); }, function () { fallbackCopy(text, okMsg); });
     } else {
-      fallbackCopy(target, publicUrl);
+      fallbackCopy(text, okMsg);
     }
   }
-  function fallbackCopy(text, publicUrl) {
+
+  function fallbackCopy(text, okMsg) {
     var ta = document.createElement("textarea");
     ta.value = text;
     ta.setAttribute("readonly", "");
@@ -2946,7 +3028,7 @@
     ta.style.opacity = "0";
     document.body.appendChild(ta);
     ta.select();
-    try { document.execCommand("copy"); toast(publicUrl ? "已复制公开链接" : "链接已复制"); }
+    try { document.execCommand("copy"); toast(okMsg); }
     catch (e) { toast("复制失败，请手动复制地址栏"); }
     document.body.removeChild(ta);
   }

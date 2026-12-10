@@ -659,6 +659,11 @@ body.no-scroll { overflow: hidden; }
   background: var(--accent-soft);
 }
 .feedback-btn.done svg { fill: currentColor; fill-opacity: 0.16; }
+.feedback-btn.share-btn:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
 .feedback-delete {
   order: -1;
   display: inline-flex;
