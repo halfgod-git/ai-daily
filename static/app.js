@@ -30,6 +30,34 @@
     var p = String(ym).split("-");
     return p[0] + " 年 " + Number(p[1]) + " 月";
   }
+  // 顶栏日期：紧凑写法，例如 12月10日。
+  function chipDate(dateStr) {
+    var m = DATE_RE.exec(dateStr || "");
+    if (!m) return dateStr || "";
+    return Number(m[2]) + "月" + Number(m[3]) + "日";
+  }
+  // 与今天的自然日差：0=今天，1=昨天，2=前天（按本地日历日计算）。
+  function daysAgo(dateStr) {
+    var m = DATE_RE.exec(dateStr || "");
+    if (!m) return null;
+    var then = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+    var now = new Date();
+    var today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    return Math.round((today - then) / 86400000);
+  }
+  function latestDailyDate() {
+    var latest = "";
+    (state.reports || []).forEach(function (r) {
+      if (r && r.date && r.date > latest) latest = r.date;
+    });
+    return latest;
+  }
+  function relDayLabel(dateStr) {
+    // 最新一期通常就是昨天那期，标「最新」而不是「昨天」，避免读起来像过期提醒。
+    if (dateStr && dateStr === latestDailyDate()) return "最新";
+    if (daysAgo(dateStr) === 2) return "前天";
+    return "";
+  }
 
   /* ------------------------------------------------------------ state */
   var state = {
@@ -518,7 +546,24 @@
   }
 
   /* ------------------------------------------------------------ topbar context */
-  function setContext(text) {
+  function renderDateChip(reportDate) {
+    if (!els.dateChip) return;
+    if (!reportDate) {
+      els.dateChip.hidden = true;
+      els.dateChip.textContent = "";
+      els.dateChip.removeAttribute("title");
+      return;
+    }
+    var rel = relDayLabel(reportDate);
+    els.dateChip.innerHTML =
+      '<span class="date-text">' + esc(chipDate(reportDate)) + "</span>" +
+      (rel ? '<span class="date-rel">' + rel + "</span>" : "");
+    els.dateChip.title = cnDate(reportDate) + " 日报" + (rel ? " · " + rel : "");
+    els.dateChip.hidden = false;
+  }
+
+  function setContext(text, reportDate) {
+    renderDateChip(reportDate);
     els.context.textContent = text || "";
     els.context.title = text || "";
   }
@@ -2493,7 +2538,7 @@
       if (seq !== state.renderSeq) return;
       if (err.notFound) {
         state.pendingJump = null;
-        setContext(cnDate(date));
+        setContext("没有这一期", date);
         document.title = "没有这一期 · AI 日报";
         showState("没有这一期", esc(cnDate(date)) + " 的日报不存在，可能还没生成。",
           '<div class="state-actions"><a class="btn" href="#/archive">全部日报</a></div>');
@@ -2512,7 +2557,7 @@
     syncFeedbackMap();
 
     document.title = d.title;
-    setContext(cnDate(d.date) + " · " + (d.weekday || ""));
+    setContext(d.weekday || "", d.date);
     els.main.innerHTML = reportHTML(d);
     renderIssueList();
     applyTagFilter();
@@ -3126,6 +3171,7 @@
     document.addEventListener("keydown", onKey);
     document.addEventListener("visibilitychange", function () {
       if (document.hidden) return;
+      if (state.route.view === "report" && state.report) renderDateChip(state.report.date);
       var tasks = [];
       if (Date.now() - state.reportsAt > LIST_TTL) tasks.push(loadReports(true));
       if (Date.now() - state.weekliesAt > LIST_TTL) tasks.push(loadWeeklies(true));
@@ -3156,6 +3202,7 @@
     els.toast = $("#toast");
     els.toTop = $("#toTop");
     els.readingProgress = $("#readingProgress");
+    els.dateChip = $("#topbarDate");
 
     initTheme();
     loadTagFilter();
