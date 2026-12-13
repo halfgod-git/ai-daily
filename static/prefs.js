@@ -1,4 +1,4 @@
-/* 首屏前应用深浅色，避免闪白。 */
+/* 首屏前应用深浅色，避免闪白；同时套用条目按钮对齐，避免加载后跳动。 */
 (function () {
   "use strict";
   var stored = null;
@@ -10,4 +10,8 @@
   html.style.colorScheme = dark ? "dark" : "light";
   var meta = document.querySelector('meta[name="theme-color"]');
   if (meta) meta.setAttribute("content", dark ? "#151517" : "#ffffff");
+
+  var align = "right";
+  try { align = localStorage.getItem("ai-report3-actions-align-v1") || "right"; } catch (e) { /* ignore */ }
+  html.setAttribute("data-actions-align", align === "left" ? "left" : "right");
 })();

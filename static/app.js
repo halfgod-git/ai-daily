@@ -85,6 +85,7 @@
     tagColorOpen: null,
     readMap: {},
     theme: "light",
+    actionsAlign: "right",
     keepSidebarOpen: false,
     filter: "",
     archiveFilter: "",
@@ -117,6 +118,33 @@
   }
   function toggleTheme() {
     applyTheme(state.theme === "dark" ? "light" : "dark", true);
+  }
+
+  /* ------------------------------------------------------------ display prefs */
+  var ACTIONS_ALIGN_KEY = "ai-report3-actions-align-v1";
+
+  // 条目按钮（有用 / 不感兴趣 / 分享）默认靠右，可切换为靠左；prefs.js 在首屏前先套用一次。
+  function applyActionsAlign(align, persist) {
+    state.actionsAlign = align === "left" ? "left" : "right";
+    document.documentElement.setAttribute("data-actions-align", state.actionsAlign);
+    $$("#alignSeg [data-align]").forEach(function (btn) {
+      var on = btn.getAttribute("data-align") === state.actionsAlign;
+      btn.classList.toggle("is-on", on);
+      btn.setAttribute("aria-pressed", on ? "true" : "false");
+    });
+    if (persist) {
+      try { localStorage.setItem(ACTIONS_ALIGN_KEY, state.actionsAlign); } catch (e) { /* ignore */ }
+    }
+  }
+
+  function initActionsAlign() {
+    var initial = document.documentElement.getAttribute("data-actions-align");
+    applyActionsAlign(initial === "left" ? "left" : "right", false);
+  }
+
+  function setActionsAlign(align) {
+    applyActionsAlign(align, true);
+    toast(align === "left" ? "条目按钮已改为靠左" : "条目按钮已改为靠右");
   }
 
   /* ------------------------------------------------------------ reading prefs */
@@ -344,6 +372,22 @@
 
   function closeTagFilterSheet() {
     var sheet = $("#tagFilterSheet");
+    if (!sheet) return;
+    sheet.hidden = true;
+    document.body.classList.remove("tf-sheet-open");
+  }
+
+  function openDisplaySheet() {
+    var sheet = $("#displaySheet");
+    if (!sheet) return;
+    sheet.hidden = false;
+    document.body.classList.add("tf-sheet-open");
+    var on = $("#alignSeg .is-on");
+    if (on) { try { on.focus({ preventScroll: true }); } catch (e) { on.focus(); } }
+  }
+
+  function closeDisplaySheet() {
+    var sheet = $("#displaySheet");
     if (!sheet) return;
     sheet.hidden = true;
     document.body.classList.remove("tf-sheet-open");
@@ -2113,8 +2157,7 @@
     }
     if (s.kind === "trends") {
       var lis = (s.items || []).map(function (it) {
-        return '<li id="item-' + esc(it.id) + '"><p><strong>' + it.titleHtml + "</strong>" + (it.html ? " " + it.html : "") + "</p>" +
-          (interactive ? feedbackActionHTML(it.id, it.title, s.title) : "") + "</li>";
+        return '<li id="item-' + esc(it.id) + '"><p><strong>' + it.titleHtml + "</strong>" + (it.html ? " " + it.html : "") + "</p></li>";
       }).join("\n");
       return "<h2>" + esc(s.title) + "</h2>\n<ol>\n" + lis + "\n</ol>";
     }
@@ -2143,7 +2186,6 @@
 
   function markdownHTML(d, opts) {
     opts = opts || {};
-    var interactive = opts.feedback !== false;
     var html = "<h1>" + esc(d.title) + "</h1>";
     html += metaBlockquote(d);
     html += tagFilterBarHTML(d);
@@ -2152,9 +2194,7 @@
     if (d.highlights && d.highlights.length) {
       html += "\n<h2>" + esc(hl ? hl.title : (d.kind === "weekly" ? "本周速览" : "今日速览")) + "</h2>";
       html += "\n<ul>\n" + d.highlights.map(function (h) {
-        return '<li id="item-' + esc(h.id) + '">' + h.fullHtml +
-          (interactive ? feedbackActionHTML(h.id, h.lead || String(h.plain || "").slice(0, 40), hl ? hl.title : "速览") : "") +
-          "</li>";
+        return '<li id="item-' + esc(h.id) + '">' + h.fullHtml + "</li>";
       }).join("\n") + "\n</ul>";
     }
 
@@ -2435,8 +2475,9 @@
       "<li>右上角搜索（快捷键 <code>/</code>）可跨全部历史日报检索标题、正文与信息源。</li>",
       "<li>每期标题下方的「标签筛选」可按标签只看或排除条目；设置保存在本机，日报与周报通用。</li>",
       "<li>右上角切换深浅色；设置保存在本机浏览器。</li>",
+      "<li>条目上的「有用 / 不感兴趣 / 分享」按钮默认靠右；点右上角「显示设置」可以改为靠左。设置保存在本机浏览器，日报与周报通用。</li>",
       local
-        ? "<li>每条要点有「有用」和「不感兴趣」两个按钮：点赞「有用」会作为正向偏好，让后续多写同类内容；拇指向下表示「不感兴趣」，需填写原因。已反馈的条目点蓝色拇指进入修改表单，表单里的「撤销反馈」需二次确认。文末还能提交整期建议或「想看更多类似」；反馈会用于优化后续日报与周报。</li>"
+        ? "<li>动态与重磅新闻等条目有「有用」和「不感兴趣」两个按钮（「今日速览 / 本周速览」和「值得跟踪的主线」不设按钮）：点赞「有用」会作为正向偏好，让后续多写同类内容；拇指向下表示「不感兴趣」，需填写原因。已反馈的条目点蓝色拇指进入修改表单，表单里的「撤销反馈」需二次确认。文末还能提交整期建议或「想看更多类似」；反馈会用于优化后续日报与周报。</li>"
         : "",
       local
         ? "<li>每条要点可加标签：报告生成时整理者会先选预设标签；你在条目上新增的标签会自动进入预设列表。标签建议右侧的 × 可把不合适分类的标签从待选列表移除（也可在「标签管理」里增删、改名、恢复），用户删除的标签不会被整理任务自动加回。</li>"
@@ -3083,6 +3124,8 @@
     var tag = (e.target && e.target.tagName || "").toLowerCase();
     var typing = tag === "input" || tag === "textarea" || (e.target && e.target.isContentEditable);
     if (e.key === "Escape") {
+      var displaySheet = $("#displaySheet");
+      if (displaySheet && !displaySheet.hidden) { closeDisplaySheet(); return; }
       var sheet = $("#tagFilterSheet");
       if (sheet && !sheet.hidden) { closeTagFilterSheet(); return; }
       if (!els.searchModal.hidden) { closeSearch(); return; }
@@ -3126,6 +3169,18 @@
     if (els.tabWeekly) els.tabWeekly.addEventListener("click", keepSidebarOnTab);
     els.btnSearch.addEventListener("click", openSearch);
     els.btnTheme.addEventListener("click", toggleTheme);
+    if (els.btnDisplay) els.btnDisplay.addEventListener("click", openDisplaySheet);
+    $$("#displaySheet [data-display-close]").forEach(function (el) {
+      el.addEventListener("click", closeDisplaySheet);
+    });
+    var alignSeg = $("#alignSeg");
+    if (alignSeg) {
+      alignSeg.addEventListener("click", function (e) {
+        var btn = e.target.closest("[data-align]");
+        if (!btn) return;
+        setActionsAlign(btn.getAttribute("data-align") === "left" ? "left" : "right");
+      });
+    }
     els.btnRefresh.addEventListener("click", refreshAll);
     els.issueList.addEventListener("click", function (e) {
       var a = e.target.closest(".issue-item");
@@ -3186,6 +3241,7 @@
     els.btnSidebar = $("#btnSidebar");
     els.btnSearch = $("#btnSearch");
     els.btnTheme = $("#btnTheme");
+    els.btnDisplay = $("#btnDisplay");
     els.btnRefresh = $("#btnRefresh");
     els.sidebarFilter = $("#sidebarFilter");
     els.sidebarFilterClear = $("#sidebarFilterClear");
@@ -3205,6 +3261,7 @@
     els.dateChip = $("#topbarDate");
 
     initTheme();
+    initActionsAlign();
     loadTagFilter();
     if (STATIC_SITE) {
       document.documentElement.classList.add("static-site");

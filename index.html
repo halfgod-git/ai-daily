@@ -10,8 +10,8 @@
 <script>window.AI_REPORT3_STATIC = true;</script>
 <meta name="theme-color" content="#ffffff" id="metaTheme" />
 <meta name="report-public-base" content="https://halfgod-git.github.io/ai-daily/" />
-<script src="static/prefs.js?v=314ed38811"></script>
-<link rel="stylesheet" href="static/style.css?v=f6145d4ab1" />
+<script src="static/prefs.js?v=d0a9b3b524"></script>
+<link rel="stylesheet" href="static/style.css?v=c8414437a1" />
 <link rel="icon" href="static/favicon.svg?v=2441f477a8" type="image/svg+xml" />
 </head>
 <body>
@@ -35,6 +35,9 @@
   <div class="topbar-actions">
     <button class="icon-btn" id="btnSearch" type="button" aria-label="搜索日报（快捷键 /）" title="搜索（/）">
       <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="5"/><path d="m13 13 4 4"/></svg>
+    </button>
+    <button class="icon-btn" id="btnDisplay" type="button" aria-label="显示设置" title="显示设置" aria-haspopup="dialog" aria-controls="displaySheet">
+      <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5.5h8M15.5 5.5H17M3 14.5h3.5M11 14.5h6"/><circle cx="13" cy="5.5" r="1.8"/><circle cx="9" cy="14.5" r="1.8"/></svg>
     </button>
     <button class="icon-btn" id="btnTheme" type="button" aria-label="切换深浅色" title="切换深浅色">
       <svg class="icon-sun" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="3.2"/><path d="M10 2.2v1.6M10 16.2v1.6M2.2 10h1.6M16.2 10h1.6M4.5 4.5l1.1 1.1M14.4 14.4l1.1 1.1M15.5 4.5l-1.1 1.1M5.6 14.4l-1.1 1.1"/></svg>
@@ -89,6 +92,25 @@
   </div>
 </div>
 
+<div class="tf-sheet pref-sheet" id="displaySheet" hidden>
+  <div class="tf-backdrop" data-display-close></div>
+  <div class="tf-panel" role="dialog" aria-modal="true" aria-labelledby="displayTitle">
+    <div class="tf-head"><strong id="displayTitle">显示设置</strong>
+      <button type="button" class="tf-close" data-display-close aria-label="关闭">×</button></div>
+    <p class="tf-hint">设置保存在本机浏览器，日报与周报通用。</p>
+    <div class="pref-row">
+      <span class="pref-label">条目按钮位置</span>
+      <span class="tf-seg" id="alignSeg" role="group" aria-label="条目按钮位置">
+        <button type="button" class="tf-btn pref-seg-btn" data-align="left" aria-pressed="false">靠左</button>
+        <button type="button" class="tf-btn pref-seg-btn is-on" data-align="right" aria-pressed="true">靠右</button>
+      </span>
+    </div>
+    <p class="tf-hint pref-note">条目上的「有用 / 不感兴趣 / 分享」按钮默认靠右，可以改成靠左；改完立即生效。</p>
+    <div class="tf-foot"><span class="pref-foot-note">日报与周报共用同一设置</span>
+      <button type="button" class="btn primary" data-display-close>完成</button></div>
+  </div>
+</div>
+
 <button class="to-top" id="toTop" type="button" aria-label="回到顶部" title="回到顶部">
   <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 16V5M5 10l5-5 5 5"/></svg>
 </button>
@@ -96,6 +118,6 @@
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
 <script src="static/static-api.js?v=8b8c2f8b4e"></script>
-<script src="static/app.js?v=e3a95018cc" defer></script>
+<script src="static/app.js?v=febe39728e" defer></script>
 </body>
 </html>
