@@ -1357,6 +1357,29 @@ body.no-scroll { overflow: hidden; }
   gap: 8px;
   margin-top: 10px;
 }
+.fb-card-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+}
+.fb-del {
+  flex: none;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-tertiary);
+  font-size: 11.5px;
+}
+.fb-del:hover { color: var(--danger); text-decoration: underline; text-underline-offset: 3px; }
+.fb-del.confirming {
+  padding: 1px 7px;
+  border: 1px solid var(--danger);
+  border-radius: 999px;
+  color: var(--danger);
+  text-decoration: none;
+}
+.fb-del:disabled { opacity: 0.55; }
 .fb-time {
   font-size: 11px;
   color: var(--text-caption);
@@ -2033,6 +2056,58 @@ body.tf-sheet-open { overflow: hidden; }
   color: var(--accent);
   border-color: var(--accent);
   background: var(--accent-soft);
+}
+.feedback-btn.favorite:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+/* 收藏页 */
+.fav-list { display: block; margin-top: 6px; }
+.fav-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 4px;
+  border-bottom: 1px solid var(--border-1);
+}
+.fav-link {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  text-decoration: none;
+  color: inherit;
+}
+.fav-link:hover .fav-title { color: var(--link); }
+.fav-meta {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+.fav-title {
+  font-size: 13.5px;
+  line-height: 20px;
+  color: var(--text-primary);
+}
+.fav-remove {
+  flex: none;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--border-2);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-tertiary);
+  font-size: 12px;
+  cursor: pointer;
+}
+.fav-remove:hover {
+  color: var(--danger);
+  border-color: var(--danger);
+  background: #ec13130f;
 }
 .btn.ghost {
   background: transparent;

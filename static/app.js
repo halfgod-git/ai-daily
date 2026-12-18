@@ -84,6 +84,8 @@
     renamingTag: null,
     tagColorOpen: null,
     readMap: {},
+    favorites: [],
+    favoriteMap: {},
     theme: "light",
     actionsAlign: "right",
     keepSidebarOpen: false,
@@ -95,7 +97,8 @@
     searchTimer: 0,
     renderSeq: 0,
     tagFilter: { include: [], exclude: [] },
-    scrollTimer: 0
+    scrollTimer: 0,
+    sidebarSwipe: null
   };
 
   var els = {};
@@ -123,7 +126,7 @@
   /* ------------------------------------------------------------ display prefs */
   var ACTIONS_ALIGN_KEY = "ai-report3-actions-align-v1";
 
-  // 条目按钮（有用 / 不感兴趣 / 分享）默认靠右，可切换为靠左；prefs.js 在首屏前先套用一次。
+  // 条目按钮（有用 / 不感兴趣 / 收藏 / 分享）默认靠右，可切换为靠左；prefs.js 在首屏前先套用一次。
   function applyActionsAlign(align, persist) {
     state.actionsAlign = align === "left" ? "left" : "right";
     document.documentElement.setAttribute("data-actions-align", state.actionsAlign);
@@ -202,22 +205,50 @@
     return "ai-report3-scroll-" + kind + "-" + date;
   }
 
+  var SCROLL_TTL_MS = 3 * 24 * 60 * 60 * 1000;
+
+  function clearReadingPosition(kind, date) {
+    try { localStorage.removeItem(scrollStoreKey(kind, date)); } catch (e) { /* ignore */ }
+  }
+
+  /* 读出的位置已过期（超过 3 天）、不是新格式或数值无效时清除并返回 0，让用户从头读。 */
+  function readReadingPosition(kind, date) {
+    var raw = null;
+    try { raw = localStorage.getItem(scrollStoreKey(kind, date)); } catch (e) { return 0; }
+    if (!raw) return 0;
+    var saved = null;
+    try { saved = JSON.parse(raw); } catch (e) { saved = null; }
+    if (!saved || typeof saved !== "object" || typeof saved.ts !== "number" ||
+        typeof saved.y !== "number" || !isFinite(saved.y) || saved.y <= 0 ||
+        Date.now() - saved.ts > SCROLL_TTL_MS) {
+      clearReadingPosition(kind, date);
+      return 0;
+    }
+    return saved.y;
+  }
+
   function saveReadingPosition() {
     var view = state.route.view;
     if (view !== "report" && view !== "weekly") return;
+    var kind = view === "weekly" ? "weekly" : "daily";
     var doc = view === "weekly" ? state.weekly : state.report;
     if (!doc || doc.date !== state.route.date) return;
-    var key = scrollStoreKey(view === "weekly" ? "weekly" : "daily", doc.date);
+    /* 已读的期不再记录位置，下次打开从头开始。 */
+    if (isRead(doc.date, kind)) return;
+    var key = scrollStoreKey(kind, doc.date);
     var y = Math.round(window.scrollY || window.pageYOffset || 0);
     try {
-      if (y > 80) localStorage.setItem(key, String(y));
+      if (y > 80) localStorage.setItem(key, JSON.stringify({ y: y, ts: Date.now() }));
       else localStorage.removeItem(key);
     } catch (e) { /* ignore */ }
   }
 
   function restoreReadingPosition(kind, date) {
-    var y = 0;
-    try { y = Number(localStorage.getItem(scrollStoreKey(kind, date)) || 0); } catch (e) { y = 0; }
+    if (isRead(date, kind)) {
+      clearReadingPosition(kind, date);
+      return;
+    }
+    var y = readReadingPosition(kind, date);
     if (y > 120) {
       window.scrollTo(0, y);
       updateProgress();
@@ -400,7 +431,7 @@
 
   function parseHash() {
     var h = (location.hash || "").replace(/^#\/?/, "");
-    if (h === "archive" || h === "weeklies" || h === "about" || h === "tags" || h === "feedback") return { view: h, date: null };
+    if (h === "archive" || h === "weeklies" || h === "about" || h === "tags" || h === "feedback" || h === "favorites") return { view: h, date: null };
     var w = h.match(/^weekly(?:\/(\d{4}-\d{2}-\d{2})(?:\/item\/([^/]+))?)?$/);
     if (w) return { view: "weekly", date: w[1] || null, item: w[2] ? safeDecode(w[2]) : null };
     var m = h.match(/^date\/(\d{4}-\d{2}-\d{2})(?:\/item\/([^/]+))?$/);
@@ -544,6 +575,7 @@
       if (!res.ok) throw new Error(data.error || "切换失败（" + res.status + "）");
       var serverRead = data.read === true;
       setRead(date, serverRead, kind);
+      if (serverRead) clearReadingPosition(kind, date);
       updateReadToggle(btn, date, kind);
       renderIssueList();
       refreshArchiveBody();
@@ -624,6 +656,7 @@
   var REASON_MAX = 500;
   var SUGGESTION_MAX = 1000;
   var deleteConfirmTimer = 0;
+  var fbDeleteTimer = 0;
   var THUMB_DOWN_SVG =
     '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" ' +
     'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">' +
@@ -641,6 +674,11 @@
     'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">' +
     '<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/>' +
     '<path d="m8.59 13.51 6.83 3.98M15.41 6.51 8.59 10.49"/>' +
+    "</svg>";
+  var FAVORITE_SVG =
+    '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" ' +
+    'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">' +
+    '<path d="M6 3h12a1 1 0 0 1 1 1v17l-7-4-7 4V4a1 1 0 0 1 1-1z"/>' +
     "</svg>";
 
   function syncFeedbackMap() {
@@ -661,11 +699,33 @@
     return (state.usefulMap && state.usefulMap[itemId]) || null;
   }
 
+  function syncFavoriteMap() {
+    var map = {};
+    (state.favorites || []).forEach(function (f) {
+      if (f && f.itemId) map[f.itemId] = f;
+    });
+    state.favoriteMap = map;
+  }
+  function favoriteFor(itemId) {
+    return (state.favoriteMap && state.favoriteMap[itemId]) || null;
+  }
+
   function shareButtonHTML() {
     return (
       '<button class="feedback-btn share-btn" type="button" data-act="share" ' +
       'aria-label="复制这条的分享链接" title="复制这条的分享链接，别人打开会直达本条">' +
       SHARE_SVG + "</button>"
+    );
+  }
+
+  function favoriteButtonHTML(itemId) {
+    if (STATIC_SITE) return "";
+    var fav = !!favoriteFor(itemId);
+    var hint = fav ? "已收藏，点击取消收藏" : "收藏这条，之后可在「收藏」页查看";
+    return (
+      '<button class="feedback-btn favorite' + (fav ? " done" : "") + '" type="button" data-act="favorite" ' +
+      'aria-pressed="' + (fav ? "true" : "false") + '" aria-label="' + esc(hint) + '" title="' + esc(hint) + '">' +
+      FAVORITE_SVG + "</button>"
     );
   }
 
@@ -694,6 +754,7 @@
       '<button class="feedback-btn' + (f ? " done" : "") + '" type="button" data-act="feedback" ' +
       'aria-expanded="false" aria-label="' + esc(label) + '" title="' + esc(tip) + '">' +
       THUMB_DOWN_SVG + "</button>" +
+      favoriteButtonHTML(itemId) +
       share +
       "</div>"
     );
@@ -983,6 +1044,50 @@
     }
   }
 
+  async function toggleFavorite(row, btn) {
+    var doc = currentDoc();
+    var kind = currentKind();
+    if (!doc || !doc.date) {
+      toast("页面状态已变化，请刷新后重试");
+      return;
+    }
+    var itemId = row.getAttribute("data-item-id");
+    if (!itemId) return;
+    var next = !favoriteFor(itemId);
+    btn.disabled = true;
+    try {
+      var res = await fetch("/api/favorites", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          kind: kind,
+          date: doc.date,
+          itemId: itemId,
+          favorite: next
+        })
+      });
+      var data = await res.json().catch(function () { return {}; });
+      if (!res.ok) throw new Error(data.error || "操作失败（" + res.status + "）");
+      state.favorites = (state.favorites || []).filter(function (f) {
+        return !(f && f.itemId === itemId);
+      });
+      if (data.favorite && data.record) state.favorites.push(data.record);
+      syncFavoriteMap();
+      doc.favorites = (state.favorites || []).slice();
+      var fav = !!favoriteFor(itemId);
+      btn.classList.toggle("done", fav);
+      btn.setAttribute("aria-pressed", fav ? "true" : "false");
+      var hint = fav ? "已收藏，点击取消收藏" : "收藏这条，之后可在「收藏」页查看";
+      btn.title = hint;
+      btn.setAttribute("aria-label", hint);
+      toast(fav ? "已收藏" : "已取消收藏");
+    } catch (err) {
+      toast((err && err.message) || "操作失败，请稍后重试");
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
   async function submitMoreLike() {
     var doc = currentDoc();
     var kind = currentKind();
@@ -1050,6 +1155,11 @@
     var fbJump = e.target.closest(".fb-jump");
     if (fbJump) {
       openFeedbackSource(fbJump);
+      return;
+    }
+    var fbDel = e.target.closest(".fb-del");
+    if (fbDel) {
+      handleFbDelete(fbDel);
       return;
     }
     var tagEdit = e.target.closest(".tag-edit");
@@ -1146,12 +1256,21 @@
       shareItem(shareBtn.closest(".item-actions"));
       return;
     }
+    var favRemoveBtn = e.target.closest("[data-fav-remove]");
+    if (favRemoveBtn) {
+      removeFavorite(favRemoveBtn);
+      return;
+    }
     var feedbackBtn = e.target.closest(".feedback-btn");
     if (feedbackBtn) {
       var row = feedbackBtn.closest(".item-actions");
       if (!row) return;
       if (feedbackBtn.getAttribute("data-act") === "useful") {
         toggleUseful(row, feedbackBtn);
+        return;
+      }
+      if (feedbackBtn.getAttribute("data-act") === "favorite") {
+        toggleFavorite(row, feedbackBtn);
         return;
       }
       var next = row.nextElementSibling;
@@ -1969,15 +2088,23 @@
         (bits.length ? '<span class="fb-target-meta">' + esc(bits.join(" · ")) + "</span>" : "") +
         "</p>";
     }
+    var fbId = rec.id || "";
+    var delBtn = STATIC_SITE ? "" :
+      '<button type="button" class="fb-del" data-fb-del="' + esc(fbId) + '"' +
+      ' data-del-type="' + esc(type) + '" data-del-kind="' + kind + '"' +
+      ' data-del-date="' + esc(rec.date || "") + '" data-del-item-id="' + esc(rec.itemId || "") + '"' +
+      ' data-confirm="0" title="删除这条反馈，删除后不再用于调整后续内容">删除</button>';
     var foot =
       '<div class="fb-card-foot">' +
       '<span class="fb-time">提交于 ' + esc(shortStamp(rec.updatedAt || rec.createdAt)) + "</span>" +
+      '<span class="fb-card-actions">' +
       '<button type="button" class="fb-jump" data-kind="' + kind + '"' +
       ' data-date="' + esc(rec.date || "") + '"' +
       ' data-title="' + esc(rec.title || "") + '">' +
       (type === "suggestion" ? "打开这一期" : "查看原条目") +
-      "</button></div>";
-    return '<article class="fb-card">' + head + reason + target + foot + "</article>";
+      "</button>" + delBtn + "</span></div>";
+    return '<article class="fb-card" data-fb-id="' + esc(fbId) + '">' +
+      head + reason + target + foot + "</article>";
   }
 
   function feedbackListHTML() {
@@ -2036,7 +2163,7 @@
       '<p class="page-sub">这里汇总你写下的、会进入生成任务的反馈：它们会同步进 ' +
       "<code>反馈/偏好摘要.md</code>（日报）与 <code>反馈/周报偏好摘要.md</code>（周报），" +
       "成为下一次选题与写法的依据。「不感兴趣」与「有用」都按条目去重、只保留最新一条；整期建议全部保留。" +
-      "要修改或撤销，请回到原条目操作。</p>" +
+      "可以点卡片上的「删除」移除一条反馈；要修改「不感兴趣」的原因，请回到原条目操作。</p>" +
       '<div class="fb-stat-grid">' +
       fbStatCell("daily", "not_interested", daily.notInterested) +
       fbStatCell("daily", "useful", daily.useful) +
@@ -2099,6 +2226,59 @@
     }
     if (title) state.pendingJump = { kind: "item", title: title };
     location.hash = (kind === "weekly" ? "#/weekly/" : "#/date/") + date;
+  }
+
+  function disarmFbDelete(btn) {
+    if (!btn) return;
+    clearTimeout(fbDeleteTimer);
+    btn.dataset.confirm = "0";
+    btn.classList.remove("confirming");
+    btn.textContent = "删除";
+    btn.title = "删除这条反馈，删除后不再用于调整后续内容";
+    btn.disabled = false;
+  }
+
+  function armFbDelete(btn) {
+    if (!btn) return;
+    btn.dataset.confirm = "1";
+    btn.classList.add("confirming");
+    btn.textContent = "确认删除？";
+    btn.title = "再点一次即删除这条反馈；4 秒内没有再次点击会自动取消";
+    clearTimeout(fbDeleteTimer);
+    fbDeleteTimer = setTimeout(function () { disarmFbDelete(btn); }, 4000);
+  }
+
+  async function handleFbDelete(btn) {
+    if (btn.dataset.confirm !== "1") {
+      armFbDelete(btn);
+      return;
+    }
+    if (btn.disabled) return;
+    btn.disabled = true;
+    btn.textContent = "删除中…";
+    var payload = {
+      id: btn.dataset.fbDel || "",
+      type: btn.dataset.delType || "",
+      kind: btn.dataset.delKind || "daily",
+      date: btn.dataset.delDate || "",
+      itemId: btn.dataset.delItemId || ""
+    };
+    try {
+      var res = await fetch("/api/feedback", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      var data = await res.json().catch(function () { return {}; });
+      if (!res.ok) throw new Error(data.error || "删除失败（" + res.status + "）");
+      clearTimeout(fbDeleteTimer);
+      await loadFeedbackSummary(true);
+      paintFeedbackPage();
+      toast("已删除这条反馈");
+    } catch (err) {
+      disarmFbDelete(btn);
+      toast((err && err.message) || "删除失败，请稍后重试");
+    }
   }
 
   /* ------------------------------------------------------------ markdown render */
@@ -2472,10 +2652,11 @@
       : "";
     var reading = [
       "<li>左侧「日报档案」可切换日期；手机上点左上角菜单展开。</li>",
+      "<li>手机上在任意页面从左向右滑动，也能打开侧边栏（等同点左上角菜单按钮）；侧边栏打开后向左滑动可收起。</li>",
       "<li>右上角搜索（快捷键 <code>/</code>）可跨全部历史日报检索标题、正文与信息源。</li>",
       "<li>每期标题下方的「标签筛选」可按标签只看或排除条目；设置保存在本机，日报与周报通用。</li>",
       "<li>右上角切换深浅色；设置保存在本机浏览器。</li>",
-      "<li>条目上的「有用 / 不感兴趣 / 分享」按钮默认靠右；点右上角「显示设置」可以改为靠左。设置保存在本机浏览器，日报与周报通用。</li>",
+      "<li>条目上的「有用 / 不感兴趣 / 收藏 / 分享」按钮默认靠右；点右上角「显示设置」可以改为靠左。设置保存在本机浏览器，日报与周报通用。</li>",
       local
         ? "<li>动态与重磅新闻等条目有「有用」和「不感兴趣」两个按钮（「今日速览 / 本周速览」和「值得跟踪的主线」不设按钮）：点赞「有用」会作为正向偏好，让后续多写同类内容；拇指向下表示「不感兴趣」，需填写原因。已反馈的条目点蓝色拇指进入修改表单，表单里的「撤销反馈」需二次确认。文末还能提交整期建议或「想看更多类似」；反馈会用于优化后续日报与周报。</li>"
         : "",
@@ -2488,6 +2669,10 @@
       local
         ? "<li>每期文末的「标为已读 / 已读」可切换已读状态；未读的期在左侧档案和「全部日报」页显示蓝色圆点。状态保存在服务端，刷新与换浏览器都会保留，默认未读。</li>"
         : "",
+      local
+        ? "<li>条目按钮里的书签可收藏或取消收藏；侧栏「收藏」页汇总所有收藏，点标题直达原条目。</li>"
+        : "",
+      "<li>阅读位置会按日期记住：重新打开同一期会回到上次读到的位置；超过 3 天未再打开会自动失效、从头开始，标为已读后也会清零。</li>",
       "<li>支持打印 / 存 PDF，会自动隐藏导航与按钮。</li>"
     ].join("");
     return (
@@ -2596,6 +2781,8 @@
     setRead(d.date, d.read === true, "daily");
     state.feedback = Array.isArray(d.feedback) ? d.feedback.slice() : [];
     syncFeedbackMap();
+    state.favorites = Array.isArray(d.favorites) ? d.favorites.slice() : [];
+    syncFavoriteMap();
 
     document.title = d.title;
     setContext(d.weekday || "", d.date);
@@ -2649,6 +2836,8 @@
     setRead(d.date, d.read === true, "weekly");
     state.feedback = Array.isArray(d.feedback) ? d.feedback.slice() : [];
     syncFeedbackMap();
+    state.favorites = Array.isArray(d.favorites) ? d.favorites.slice() : [];
+    syncFavoriteMap();
     document.title = d.title;
     setContext((d.weekLabel || cnDate(d.date)) + " · 周报");
     els.main.innerHTML = weeklyHTML(d);
@@ -2747,6 +2936,97 @@
     if (!STATIC_SITE) loadGenerationStatus();
   }
 
+  /* ------------------------------------------------------------ favorites page */
+  async function loadAllFavorites() {
+    var res = await fetch("/api/favorites", { cache: "no-store" });
+    if (!res.ok) throw new Error("获取收藏失败（" + res.status + "）");
+    var data = await res.json();
+    state.favorites = Array.isArray(data.favorites) ? data.favorites : [];
+    syncFavoriteMap();
+    return state.favorites;
+  }
+
+  function favoritePageHTML() {
+    var items = state.favorites || [];
+    var sub = items.length
+      ? "共 " + items.length + " 条 · 点标题直达原文；取消收藏后会从列表移除。"
+      : "还没有收藏。在日报或周报条目上点书签按钮即可收藏。";
+    var rows = items.map(function (it) {
+      var kind = it.kind === "weekly" ? "weekly" : "daily";
+      var bits = [kind === "weekly" ? "周报" : "日报", it.date || ""];
+      if (it.section) bits.push(it.section);
+      if (it.number) bits.push("#" + it.number);
+      var href = itemHash(kind, it.date || "", it.itemId || "");
+      return (
+        '<div class="fav-row">' +
+        '<a class="fav-link" href="' + esc(href) + '">' +
+        '<span class="fav-meta">' + esc(bits.join(" · ")) + "</span>" +
+        '<span class="fav-title">' + esc(it.title || "（无标题）") + "</span>" +
+        "</a>" +
+        '<button type="button" class="fav-remove" data-fav-remove data-kind="' + kind +
+        '" data-date="' + esc(it.date || "") + '" data-item-id="' + esc(it.itemId || "") + '">取消收藏</button>' +
+        "</div>"
+      );
+    }).join("");
+    return (
+      '<div class="page fav-page">' +
+      "<h1>收藏</h1>" +
+      '<p class="page-sub">' + esc(sub) + "</p>" +
+      (items.length ? '<div class="fav-list">' + rows + "</div>" : '<p class="page-empty">还没有收藏。</p>') +
+      "</div>"
+    );
+  }
+
+  async function renderFavorites() {
+    var seq = ++state.renderSeq;
+    document.title = "收藏 · AI 日报";
+    setContext("收藏");
+    showSkeleton();
+    try {
+      await loadAllFavorites();
+    } catch (err) {
+      if (seq !== state.renderSeq) return;
+      showError(err);
+      return;
+    }
+    if (seq !== state.renderSeq) return;
+    els.main.innerHTML = favoritePageHTML();
+    renderIssueList();
+  }
+
+  async function removeFavorite(btn) {
+    if (!btn || btn.disabled) return;
+    var kind = btn.dataset.kind === "weekly" ? "weekly" : "daily";
+    var date = btn.dataset.date || "";
+    var itemId = btn.dataset.itemId || "";
+    if (!date || !itemId) return;
+    btn.disabled = true;
+    try {
+      var res = await fetch("/api/favorites", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ kind: kind, date: date, itemId: itemId, favorite: false })
+      });
+      var data = await res.json().catch(function () { return {}; });
+      if (!res.ok) throw new Error(data.error || "取消收藏失败（" + res.status + "）");
+      state.favorites = (state.favorites || []).filter(function (f) {
+        return !(f && f.kind === kind && f.date === date && f.itemId === itemId);
+      });
+      syncFavoriteMap();
+      [state.report, state.weekly].forEach(function (doc) {
+        if (!doc || doc.date !== date) return;
+        doc.favorites = (doc.favorites || []).filter(function (f) {
+          return !(f && f.itemId === itemId);
+        });
+      });
+      els.main.innerHTML = favoritePageHTML();
+      toast("已取消收藏");
+    } catch (err) {
+      btn.disabled = false;
+      toast((err && err.message) || "取消收藏失败，请稍后重试");
+    }
+  }
+
   /* ------------------------------------------------------------ router */
   async function ensureReports() {
     if (!state.reports.length || Date.now() - state.reportsAt > LIST_TTL) {
@@ -2766,7 +3046,7 @@
     closeSearch(true);
     if (!keepSidebar) closeSidebar(true);
     var next = parseHash();
-    if (STATIC_SITE && (next.view === "tags" || next.view === "feedback")) {
+    if (STATIC_SITE && (next.view === "tags" || next.view === "feedback" || next.view === "favorites")) {
       next = { view: "report", date: null };
       try { history.replaceState(null, "", "#/"); } catch (e) { /* ignore */ }
     }
@@ -2799,6 +3079,11 @@
       } catch (err) { /* 侧栏列表加载失败不影响汇总页本身 */ }
       await renderFeedback();
       renderIssueList();
+      return;
+    }
+    if (next.view === "favorites") {
+      state.pendingJump = null;
+      await renderFavorites();
       return;
     }
     if (next.view === "about") {
@@ -2927,6 +3212,47 @@
     try { stored = localStorage.getItem("ai-report3-sidebar"); } catch (e) { /* ignore */ }
     if (stored === "0") els.layout.classList.add("sidebar-collapsed");
     els.btnSidebar.setAttribute("aria-expanded", stored === "0" ? "false" : "true");
+  }
+
+  /* 手机端在任意页面右滑打开侧边栏（等价于左上角菜单按钮），打开后左滑收起。 */
+  function canSwipeOpenSidebar() {
+    if (!isMobile()) return false;
+    if (els.layout.classList.contains("sidebar-open")) return false;
+    if (!els.searchModal.hidden || document.body.classList.contains("tf-sheet-open")) return false;
+    return true;
+  }
+
+  function onReportTouchStart(e) {
+    state.sidebarSwipe = null;
+    if (!isMobile() || e.touches.length !== 1) return;
+    if (!els.searchModal.hidden || document.body.classList.contains("tf-sheet-open")) return;
+    var target = e.target;
+    if (target && target.closest &&
+        target.closest("input, textarea, select, [contenteditable='true']")) return;
+    var t = e.touches[0];
+    if (els.layout.classList.contains("sidebar-open")) {
+      state.sidebarSwipe = { x: t.clientX, y: t.clientY, action: "close" };
+      return;
+    }
+    if (!canSwipeOpenSidebar()) return;
+    state.sidebarSwipe = { x: t.clientX, y: t.clientY, action: "open" };
+  }
+
+  function onReportTouchEnd(e) {
+    var start = state.sidebarSwipe;
+    state.sidebarSwipe = null;
+    if (!start || !e.changedTouches || !e.changedTouches.length) return;
+    if (!isMobile()) return;
+    if (!els.searchModal.hidden || document.body.classList.contains("tf-sheet-open")) return;
+    var t = e.changedTouches[0];
+    var dx = t.clientX - start.x;
+    var dy = t.clientY - start.y;
+    if (Math.abs(dx) < Math.abs(dy) * 1.5) return;
+    if (start.action === "close") {
+      if (dx <= -60 && els.layout.classList.contains("sidebar-open")) closeSidebar();
+      return;
+    }
+    if (dx >= 60 && canSwipeOpenSidebar()) openSidebar();
   }
 
   /* ------------------------------------------------------------ search */
@@ -3213,6 +3539,9 @@
       window.scrollTo({ top: 0, behavior: "smooth" });
     });
     window.addEventListener("scroll", onScroll, { passive: true });
+    document.addEventListener("touchstart", onReportTouchStart, { passive: true });
+    document.addEventListener("touchend", onReportTouchEnd, { passive: true });
+    document.addEventListener("touchcancel", function () { state.sidebarSwipe = null; }, { passive: true });
     window.addEventListener("resize", function () {
       if (!isMobile()) {
         closeSidebar(true);
