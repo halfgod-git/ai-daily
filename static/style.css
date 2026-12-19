@@ -1707,34 +1707,6 @@ body.no-scroll { overflow: hidden; }
 }
 
 /* ---------------------------------------------------------------- floats */
-.to-top {
-  position: fixed;
-  right: 18px;
-  bottom: calc(18px + env(safe-area-inset-bottom));
-  z-index: 60;
-  width: 32px;
-  height: 32px;
-  display: grid;
-  place-items: center;
-  padding: 0;
-  border: 1px solid var(--border-2);
-  border-radius: 50%;
-  background: var(--bg-base);
-  color: var(--text-secondary);
-  box-shadow: var(--shadow-float);
-  opacity: 0;
-  transform: translateY(6px);
-  pointer-events: none;
-  transition: opacity 0.18s var(--ease), transform 0.18s var(--ease);
-}
-.to-top.show { opacity: 1; transform: none; pointer-events: auto; }
-.to-top:hover { color: var(--text-primary); background: var(--bg-hover); }
-.to-top svg {
-  width: 15px; height: 15px;
-  fill: none; stroke: currentColor;
-  stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round;
-}
-
 .toast {
   position: fixed;
   left: 50%;
@@ -1810,7 +1782,7 @@ body.no-scroll { overflow: hidden; }
 @media print {
   :root { color-scheme: light; }
   body { background: #fff; color: #000; }
-  .topbar, .sidebar, .backdrop, .to-top, .toast, .search-modal, .doc-footer, .doc-footnote,
+  .topbar, .sidebar, .backdrop, .toast, .search-modal, .doc-footer, .doc-footnote,
   .item-actions, .feedback-form, .feedback-box, .item-tags, .tag-form, .read-toggle, .issue-dot, .archive-dot,
   .fb-toolbar, .fb-jump { display: none !important; }
   .layout { display: block; }

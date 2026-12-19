@@ -2154,15 +2154,16 @@
     var weekly = counts.weekly || {};
     var records = data.records || { total: 0, effective: 0 };
     var digests = data.digests || {};
-    var updated = digests.daily || digests.weekly;
+    var updated = digests.unified || digests.daily || digests.weekly;
     var meta = "原始记录 " + (records.total || 0) + " 条 · 去重后生效 " + (records.effective || 0) + " 条" +
       (updated ? " · 摘要最近更新 " + shortStamp(updated) : " · 摘要尚未生成");
     return (
       '<div class="page fb-page">' +
       "<h1>反馈汇总</h1>" +
       '<p class="page-sub">这里汇总你写下的、会进入生成任务的反馈：它们会同步进 ' +
-      "<code>反馈/偏好摘要.md</code>（日报）与 <code>反馈/周报偏好摘要.md</code>（周报），" +
-      "成为下一次选题与写法的依据。「不感兴趣」与「有用」都按条目去重、只保留最新一条；整期建议全部保留。" +
+      "<code>反馈/偏好摘要.md</code>，日报与周报生成任务读取同一份摘要，" +
+      "成为下一次选题与写法的依据：在周报提的反馈对日报同样生效，反之亦然。" +
+      "「不感兴趣」与「有用」都按条目去重、只保留最新一条；整期建议全部保留。" +
       "可以点卡片上的「删除」移除一条反馈；要修改「不感兴趣」的原因，请回到原条目操作。</p>" +
       '<div class="fb-stat-grid">' +
       fbStatCell("daily", "not_interested", daily.notInterested) +
@@ -3475,7 +3476,6 @@
   }
 
   function onScroll() {
-    els.toTop.classList.toggle("show", window.scrollY > 600);
     updateProgress();
     clearTimeout(state.scrollTimer);
     state.scrollTimer = setTimeout(saveReadingPosition, 350);
@@ -3535,9 +3535,6 @@
     $$("[data-close-search]").forEach(function (el) {
       el.addEventListener("click", function () { closeSearch(); });
     });
-    els.toTop.addEventListener("click", function () {
-      window.scrollTo({ top: 0, behavior: "smooth" });
-    });
     window.addEventListener("scroll", onScroll, { passive: true });
     document.addEventListener("touchstart", onReportTouchStart, { passive: true });
     document.addEventListener("touchend", onReportTouchEnd, { passive: true });
@@ -3585,7 +3582,6 @@
     els.searchInput = $("#searchInput");
     els.searchResults = $("#searchResults");
     els.toast = $("#toast");
-    els.toTop = $("#toTop");
     els.readingProgress = $("#readingProgress");
     els.dateChip = $("#topbarDate");
 
