@@ -809,7 +809,6 @@
       '<div class="feedback-form-foot">' +
       '<span class="feedback-error" id="suggestionError" role="alert"></span>' +
       '<span class="feedback-count" id="suggestionCount">0/' + SUGGESTION_MAX + "</span>" +
-      '<button class="btn ghost" id="suggestionMore" type="button" title="提交一条「想看更多类似本期」的正向建议">想看更多类似</button>' +
       '<button class="btn primary" id="suggestionSubmit" type="button">提交建议</button>' +
       "</div>" +
       '<p class="feedback-thanks" id="suggestionThanks" hidden>已收到建议，感谢！会用于优化后续' + label + "。</p>" +
@@ -1088,38 +1087,6 @@
     }
   }
 
-  async function submitMoreLike() {
-    var doc = currentDoc();
-    var kind = currentKind();
-    if (!doc || !doc.date) {
-      toast("页面状态已变化，请刷新后重试");
-      return;
-    }
-    var btn = $("#suggestionMore");
-    if (btn) btn.disabled = true;
-    try {
-      var res = await fetch("/api/feedback", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          type: "suggestion",
-          kind: kind,
-          date: doc.date,
-          reason: "想看更多类似本期的选题和写法"
-        })
-      });
-      var data = await res.json().catch(function () { return {}; });
-      if (!res.ok) throw new Error(data.error || "提交失败（" + res.status + "）");
-      var thanks = $("#suggestionThanks");
-      if (thanks) thanks.hidden = false;
-      toast("已记录：想看更多类似本期");
-    } catch (err) {
-      toast((err && err.message) || "提交失败，请稍后重试");
-    } finally {
-      if (btn) btn.disabled = false;
-    }
-  }
-
   function onMainClick(e) {
     var tfOpen = e.target.closest("[data-tf-open]");
     if (tfOpen) {
@@ -1324,10 +1291,6 @@
     }
     if (e.target.closest("#suggestionSubmit")) {
       submitSuggestion();
-      return;
-    }
-    if (e.target.closest("#suggestionMore")) {
-      submitMoreLike();
       return;
     }
   }
@@ -2659,7 +2622,7 @@
       "<li>右上角切换深浅色；设置保存在本机浏览器。</li>",
       "<li>条目上的「有用 / 不感兴趣 / 收藏 / 分享」按钮默认靠右；点右上角「显示设置」可以改为靠左。设置保存在本机浏览器，日报与周报通用。</li>",
       local
-        ? "<li>动态与重磅新闻等条目有「有用」和「不感兴趣」两个按钮（「今日速览 / 本周速览」和「值得跟踪的主线」不设按钮）：点赞「有用」会作为正向偏好，让后续多写同类内容；拇指向下表示「不感兴趣」，需填写原因。已反馈的条目点蓝色拇指进入修改表单，表单里的「撤销反馈」需二次确认。文末还能提交整期建议或「想看更多类似」；反馈会用于优化后续日报与周报。</li>"
+        ? "<li>动态与重磅新闻等条目有「有用」和「不感兴趣」两个按钮（「今日速览 / 本周速览」和「值得跟踪的主线」不设按钮）：点赞「有用」会作为正向偏好，让后续多写同类内容；拇指向下表示「不感兴趣」，需填写原因。已反馈的条目点蓝色拇指进入修改表单，表单里的「撤销反馈」需二次确认。文末还能提交整期建议；反馈会用于优化后续日报与周报。</li>"
         : "",
       local
         ? "<li>每条要点可加标签：报告生成时整理者会先选预设标签；你在条目上新增的标签会自动进入预设列表。标签建议右侧的 × 可把不合适分类的标签从待选列表移除（也可在「标签管理」里增删、改名、恢复），用户删除的标签不会被整理任务自动加回。</li>"
