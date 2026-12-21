@@ -12,9 +12,176 @@
   var DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
   var LIST_TTL = 5 * 60 * 1000;
   var REPORT_TTL = 5 * 60 * 1000;
-  // 只读静态站点（GitHub Pages）模式：由构建产物注入，服务端模式始终为 false。
-  // 静态模式下隐藏一切写操作入口，避免出现点了没反应的按钮。
-  var STATIC_SITE = !!window.AI_REPORT3_STATIC;
+  /* ------------------------------------------------------------ api-client */
+  // 所有 /api/* 调用只经过这里：request 统一 method/headers/JSON 解析/错误处理，
+  // endpoints 按接口命名。服务端模式走 fetch；静态站点由构建产物里的
+  // static-api.js 注册 capability adapter，界面用 api.can(...) 查询能力。
+  var api = (function () {
+    // 静态模式标记只在这里读一次，供能力默认值与适配器判断使用。
+    var STATIC_SITE = !!window.AI_REPORT3_STATIC;
+    var ADAPTER = window.AI_REPORT3_STATIC_ADAPTER || null;
+    var CAPABILITY_NAMES = [
+      "live-content", "read-state", "item-feedback", "favorites", "suggestions",
+      "tag-edit", "tag-manage", "feedback-page", "feedback-delete", "generation"
+    ];
+    var CAPABILITIES = {};
+    CAPABILITY_NAMES.forEach(function (name) {
+      CAPABILITIES[name] = !STATIC_SITE;
+    });
+    if (ADAPTER && ADAPTER.capabilities) {
+      Object.keys(ADAPTER.capabilities).forEach(function (name) {
+        CAPABILITIES[name] = !!ADAPTER.capabilities[name];
+      });
+    }
+
+    function can(name) {
+      return !!CAPABILITIES[name];
+    }
+
+    function apiError(status, message, code) {
+      var err = new Error(message || "请求失败");
+      err.status = status;
+      if (code) err.code = code;
+      return err;
+    }
+
+    function requestError(res, data, opts) {
+      var serverMessage = data && typeof data.error === "string" ? data.error : "";
+      var fallback = opts.errorMessage || "请求失败";
+      var message = opts.preferServerError !== false && serverMessage
+        ? serverMessage
+        : fallback + "（" + res.status + "）";
+      return apiError(res.status, message, data && data.code);
+    }
+
+    // 唯一发 fetch 的地方：统一 cache、JSON body/header、JSON 解析与错误处理。
+    async function request(path, opts) {
+      opts = opts || {};
+      var method = (opts.method || "GET").toUpperCase();
+      var init = { method: method, cache: "no-store" };
+      if (opts.body !== undefined) {
+        init.headers = { "Content-Type": "application/json" };
+        init.body = JSON.stringify(opts.body);
+      }
+      if (opts.headers) init.headers = Object.assign({}, init.headers || {}, opts.headers);
+      var res;
+      try {
+        res = await fetch(path, init);
+      } catch (e) {
+        throw apiError(0, "网络异常，请稍后重试", "network");
+      }
+      var data = await res.json().catch(function () { return {}; });
+      if (!res.ok) throw requestError(res, data, opts);
+      return data;
+    }
+
+    function withNotFound(promise, message) {
+      return promise.catch(function (err) {
+        if (err && err.status === 404) {
+          err.message = message;
+          err.notFound = true;
+        }
+        throw err;
+      });
+    }
+
+    // HTTP 传输：接口名 → 路径/方法；静态适配器实现同名方法。
+    var http = {
+      listReports: function () {
+        return request("/api/reports", {
+          errorMessage: "获取日报列表失败", preferServerError: false
+        }).then(function (data) { return data.reports || []; });
+      },
+      listWeeklies: function () {
+        return request("/api/weeklies", {
+          errorMessage: "获取周报列表失败", preferServerError: false
+        }).then(function (data) { return data.weeklies || []; });
+      },
+      getReport: function (date) {
+        return withNotFound(
+          request("/api/report/" + encodeURIComponent(date), {
+            errorMessage: "读取日报失败", preferServerError: false
+          }).then(function (data) { return data.report; }),
+          "没有这一期日报"
+        );
+      },
+      getWeekly: function (date) {
+        return withNotFound(
+          request("/api/weekly/" + encodeURIComponent(date), {
+            errorMessage: "读取周报失败", preferServerError: false
+          }).then(function (data) { return data.report; }),
+          "没有这一期周报"
+        );
+      },
+      getTags: function () {
+        return request("/api/tags", { errorMessage: "获取标签失败", preferServerError: false });
+      },
+      setRead: function (payload) {
+        return request("/api/read", { method: "POST", body: payload, errorMessage: "切换失败" });
+      },
+      addFeedback: function (payload, errorMessage) {
+        return request("/api/feedback", {
+          method: "POST", body: payload, errorMessage: errorMessage || "提交失败"
+        });
+      },
+      deleteFeedback: function (payload, errorMessage) {
+        return request("/api/feedback", {
+          method: "DELETE", body: payload, errorMessage: errorMessage || "撤销失败"
+        });
+      },
+      setFavorite: function (payload, errorMessage) {
+        return request("/api/favorites", {
+          method: "POST", body: payload, errorMessage: errorMessage || "操作失败"
+        });
+      },
+      getFavorites: function () {
+        return request("/api/favorites", {
+          errorMessage: "获取收藏失败", preferServerError: false
+        }).then(function (data) {
+          return Array.isArray(data.favorites) ? data.favorites : [];
+        });
+      },
+      tagAction: function (payload, errorMessage) {
+        return request("/api/tags", {
+          method: "POST", body: payload, errorMessage: errorMessage || "操作失败"
+        });
+      },
+      saveItemTags: function (payload, errorMessage) {
+        return request("/api/tags/item", {
+          method: "POST", body: payload, errorMessage: errorMessage || "保存失败"
+        });
+      },
+      getFeedbackSummary: function () {
+        return request("/api/feedback/summary", {
+          errorMessage: "获取反馈汇总失败", preferServerError: false
+        });
+      },
+      getGeneration: function (limit) {
+        return request("/api/generation?limit=" + encodeURIComponent(limit || 10), {
+          errorMessage: "读取生成台账失败", preferServerError: false
+        });
+      },
+      search: function (query, scope) {
+        return request("/api/search?scope=" + encodeURIComponent(scope || "all") +
+          "&q=" + encodeURIComponent(query || ""), {
+          errorMessage: "搜索失败", preferServerError: false
+        }).then(function (data) { return data.results || []; });
+      }
+    };
+
+    var endpoints = {};
+    Object.keys(http).forEach(function (name) {
+      endpoints[name] = function () {
+        var target = ADAPTER || http;
+        if (typeof target[name] !== "function") {
+          return Promise.reject(apiError(501, "只读站点不支持此操作", "unsupported"));
+        }
+        return target[name].apply(target, arguments);
+      };
+    });
+
+    return { can: can, request: request, endpoints: endpoints };
+  })();
 
   function cnDate(dateStr) {
     var m = DATE_RE.exec(dateStr || "");
@@ -394,35 +561,43 @@
     });
   }
 
-  function openTagFilterSheet() {
-    var sheet = $("#tagFilterSheet");
+  // 底部弹层开关共用一份显隐/遮罩逻辑；具体弹层由各自 widget 调用。
+  function setSheetOpen(sheet, open) {
     if (!sheet) return;
-    sheet.hidden = false;
-    document.body.classList.add("tf-sheet-open");
+    sheet.hidden = !open;
+    document.body.classList.toggle("tf-sheet-open", !!open);
+  }
+
+  function openTagFilterSheet() {
+    setSheetOpen($("#tagFilterSheet"), true);
   }
 
   function closeTagFilterSheet() {
-    var sheet = $("#tagFilterSheet");
-    if (!sheet) return;
-    sheet.hidden = true;
-    document.body.classList.remove("tf-sheet-open");
+    setSheetOpen($("#tagFilterSheet"), false);
   }
 
   function openDisplaySheet() {
     var sheet = $("#displaySheet");
     if (!sheet) return;
-    sheet.hidden = false;
-    document.body.classList.add("tf-sheet-open");
+    setSheetOpen(sheet, true);
     var on = $("#alignSeg .is-on");
     if (on) { try { on.focus({ preventScroll: true }); } catch (e) { on.focus(); } }
   }
 
   function closeDisplaySheet() {
-    var sheet = $("#displaySheet");
-    if (!sheet) return;
-    sheet.hidden = true;
-    document.body.classList.remove("tf-sheet-open");
+    setSheetOpen($("#displaySheet"), false);
   }
+
+  var displaySheetWidget = {
+    open: openDisplaySheet,
+    close: closeDisplaySheet,
+    attach: function () {
+      if (els.btnDisplay) els.btnDisplay.addEventListener("click", displaySheetWidget.open);
+      $$("#displaySheet [data-display-close]").forEach(function (el) {
+        el.addEventListener("click", displaySheetWidget.close);
+      });
+    }
+  };
 
   /* ------------------------------------------------------------ data */
   function safeDecode(s) {
@@ -444,31 +619,295 @@
     return base + date + "/item/" + encodeURIComponent(itemId);
   }
 
-  async function loadReports(force) {
-    if (!force && state.reports.length && Date.now() - state.reportsAt < LIST_TTL) return state.reports;
-    var res = await fetch("/api/reports", { cache: "no-store" });
-    if (!res.ok) throw new Error("获取日报列表失败（" + res.status + "）");
-    var data = await res.json();
-    state.reports = data.reports || [];
-    state.reports.forEach(function (r) {
-      if (r && r.date) state.readMap[readKey(r.date, "daily")] = r.read === true;
-    });
-    state.reportsAt = Date.now();
-    return state.reports;
-  }
+  /* ------------------------------------------------------------ report lifecycle */
+  // 日报（daily）与周报（weekly）的列表/正文/归档生命周期只有一份实现，按 kind 参数化；
+  // 差异（路由 hash、接口、文案、周标签）集中在 KINDS 配置里。
+  var reports = (function () {
+    var KINDS = {
+      daily: {
+        view: "report",
+        listKey: "reports",
+        listAtKey: "reportsAt",
+        docKey: "report",
+        docAtKey: "reportAt",
+        listEndpoint: "listReports",
+        docEndpoint: "getReport",
+        hashBase: "#/date/",
+        archiveHash: "#/archive",
+        archiveTitle: "全部日报",
+        archiveDocTitle: "全部日报 · AI 日报",
+        subUnit: " 条要点",
+        subNote: "",
+        filterPlaceholder: "筛选日期或标题…",
+        filterLabel: "筛选日报",
+        emptyRows: function () { return "没有匹配的日报。"; },
+        rowTitle: function (r) {
+          return esc((r.title || "AI 领域日报").replace(/\s*·\s*\d{4}.*$/, "")) +
+            " · " + esc(r.weekday || "");
+        },
+        rowMeta: function (r) { return r.itemCount + " 条 · 约 " + r.readingMinutes + " 分钟"; },
+        notFoundContext: function () { return "没有这一期"; },
+        notFoundHasDate: true,
+        notFoundTitle: "没有这一期 · AI 日报",
+        notFoundHeading: "没有这一期",
+        notFoundText: function (date) { return esc(cnDate(date)) + " 的日报不存在，可能还没生成。"; },
+        docContext: function (d) { return d.weekday || ""; },
+        docContextHasDate: true,
+        jumpToast: "这条内容可能已调整，已打开本期日报"
+      },
+      weekly: {
+        view: "weekly",
+        listKey: "weeklies",
+        listAtKey: "weekliesAt",
+        docKey: "weekly",
+        docAtKey: "weeklyAt",
+        listEndpoint: "listWeeklies",
+        docEndpoint: "getWeekly",
+        hashBase: "#/weekly/",
+        archiveHash: "#/weeklies",
+        archiveTitle: "全部周报",
+        archiveDocTitle: "全部周报 · AI 周报",
+        subUnit: " 条热点",
+        subNote: "。周报独立检索每周热门动态，不复述日报。",
+        filterPlaceholder: "筛选日期、周区间或标题…",
+        filterLabel: "筛选周报",
+        emptyRows: function () {
+          return state.weeklies.length
+            ? "没有匹配的周报。"
+            : "还没有周报。每周六的定时任务生成后会自动出现在这里。";
+        },
+        rowTitle: function (r) { return esc(r.weekLabel || r.title || ""); },
+        rowMeta: function (r) { return r.itemCount + " 条热点 · 约 " + r.readingMinutes + " 分钟"; },
+        notFoundContext: function (date) { return cnDate(date) + " · 周报"; },
+        notFoundHasDate: false,
+        notFoundTitle: "没有这一期周报 · AI 周报",
+        notFoundHeading: "没有这一期周报",
+        notFoundText: function (date) { return esc(cnDate(date)) + " 所在周的周报不存在，可能还没生成。"; },
+        docContext: function (d) { return (d.weekLabel || cnDate(d.date)) + " · 周报"; },
+        docContextHasDate: false,
+        jumpToast: "这条内容可能已调整，已打开本期周报"
+      }
+    };
 
-  async function loadWeeklies(force) {
-    if (!force && state.weeklies.length && Date.now() - state.weekliesAt < LIST_TTL) return state.weeklies;
-    var res = await fetch("/api/weeklies", { cache: "no-store" });
-    if (!res.ok) throw new Error("获取周报列表失败（" + res.status + "）");
-    var data = await res.json();
-    state.weeklies = data.weeklies || [];
-    state.weeklies.forEach(function (r) {
-      if (r && r.date) state.readMap[readKey(r.date, "weekly")] = r.read === true;
-    });
-    state.weekliesAt = Date.now();
-    return state.weeklies;
-  }
+    function cfg(kind) {
+      return kind === "weekly" ? KINDS.weekly : KINDS.daily;
+    }
+
+    async function list(kind, force) {
+      var c = cfg(kind);
+      var rows = state[c.listKey];
+      if (!force && rows.length && Date.now() - state[c.listAtKey] < LIST_TTL) return rows;
+      rows = await api.endpoints[c.listEndpoint]();
+      state[c.listKey] = rows;
+      rows.forEach(function (r) {
+        if (r && r.date) state.readMap[readKey(r.date, kind)] = r.read === true;
+      });
+      state[c.listAtKey] = Date.now();
+      return rows;
+    }
+
+    async function ensure(kind) {
+      var c = cfg(kind);
+      if (!state[c.listKey].length || Date.now() - state[c.listAtKey] > LIST_TTL) {
+        await list(kind, true);
+      }
+    }
+
+    function loadDoc(kind, date, force) {
+      var c = cfg(kind);
+      var doc = state[c.docKey];
+      if (!force && doc && doc.date === date && Date.now() - state[c.docAtKey] < REPORT_TTL) {
+        return Promise.resolve(doc);
+      }
+      return api.endpoints[c.docEndpoint](date);
+    }
+
+    function docHTML(kind, d) {
+      return (
+        '<div class="doc">' +
+        '<div class="doc-body">' +
+        '<article class="markdown" id="docBody">' + markdownHTML(d, { feedback: true }) + "</article>" +
+        suggestionBoxHTML(kind) +
+        footerHTML(d, kind) +
+        "</div></div>"
+      );
+    }
+
+    function filtered(kind) {
+      var c = cfg(kind);
+      var source = state[c.listKey];
+      var q = (state.archiveFilter || "").trim().toLowerCase();
+      if (!q) return source;
+      return source.filter(function (r) {
+        return r.date.indexOf(q) >= 0 ||
+          (r.title || "").toLowerCase().indexOf(q) >= 0 ||
+          (r.lead || "").toLowerCase().indexOf(q) >= 0 ||
+          (r.weekLabel || "").toLowerCase().indexOf(q) >= 0;
+      });
+    }
+
+    function rowsHTML(kind, rows) {
+      var c = cfg(kind);
+      if (!rows.length) return '<p class="page-empty">' + c.emptyRows() + "</p>";
+      var groups = {};
+      rows.forEach(function (r) {
+        var m = r.date.slice(0, 7);
+        (groups[m] = groups[m] || []).push(r);
+      });
+      return Object.keys(groups).sort().reverse().map(function (m) {
+        var lis = groups[m].map(function (r) {
+          return (
+            '<a class="archive-row" href="' + c.hashBase + r.date + '">' +
+            '<span class="archive-date">' + readDotHTML("archive-dot", r.date, kind) + r.date + "</span>" +
+            '<span class="archive-title">' + c.rowTitle(r) + "</span>" +
+            '<span class="archive-meta">' + c.rowMeta(r) + "</span>" +
+            "</a>"
+          );
+        }).join("");
+        return '<div class="month-title">' + monthCn(m) + " · " + groups[m].length + " 期</div>" +
+          '<div class="archive-list">' + lis + "</div>";
+      }).join("");
+    }
+
+    function filteredListHTML(kind) {
+      return rowsHTML(kind, filtered(kind));
+    }
+
+    function pageHTML(kind) {
+      var c = cfg(kind);
+      var source = state[c.listKey];
+      var total = source.reduce(function (a, r) { return a + r.itemCount; }, 0);
+      var first = source[source.length - 1];
+      var last = source[0];
+      var range = first && last ? first.date + " — " + last.date : "";
+      return (
+        '<div class="page">' +
+        "<h1>" + c.archiveTitle + "</h1>" +
+        '<p class="page-sub">' + source.length + " 期 · " + total + c.subUnit +
+        (range ? " · " + range : "") + c.subNote + "</p>" +
+        '<div class="page-search">' +
+        '<svg class="search-icon" viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="5"/><path d="m13 13 4 4"/></svg>' +
+        '<input id="archiveFilter" type="search" placeholder="' + c.filterPlaceholder +
+        '" autocomplete="off" aria-label="' + c.filterLabel + '" />' +
+        "</div>" +
+        '<div id="archiveBody">' + rowsHTML(kind, source) + "</div>" +
+        "</div>"
+      );
+    }
+
+    async function renderDoc(kind, date, force) {
+      var c = cfg(kind);
+      var seq = ++state.renderSeq;
+      var doc = state[c.docKey];
+      var cached = doc && doc.date === date && Date.now() - state[c.docAtKey] < REPORT_TTL;
+      if (!cached || force) showSkeleton();
+      var d;
+      try {
+        d = await loadDoc(kind, date, force);
+      } catch (err) {
+        if (seq !== state.renderSeq) return;
+        if (err.notFound) {
+          state.pendingJump = null;
+          setContext(c.notFoundContext(date), c.notFoundHasDate ? date : undefined);
+          document.title = c.notFoundTitle;
+          showState(c.notFoundHeading, c.notFoundText(date),
+            '<div class="state-actions"><a class="btn" href="' + c.archiveHash + '">' + c.archiveTitle + "</a></div>");
+          renderIssueList();
+          return;
+        }
+        state.pendingJump = null;
+        showError(err);
+        return;
+      }
+      if (seq !== state.renderSeq) return;
+      state[c.docKey] = d;
+      state[c.docAtKey] = Date.now();
+      setRead(d.date, d.read === true, kind);
+      state.feedback = Array.isArray(d.feedback) ? d.feedback.slice() : [];
+      syncFeedbackMap();
+      state.favorites = Array.isArray(d.favorites) ? d.favorites.slice() : [];
+      syncFavoriteMap();
+
+      document.title = d.title;
+      setContext(c.docContext(d), c.docContextHasDate ? d.date : undefined);
+      els.main.innerHTML = docHTML(kind, d);
+      renderIssueList();
+      applyTagFilter();
+      if (state.route.item) {
+        requestAnimationFrame(function () {
+          if (!jumpToItemId(state.route.item, false)) toast(c.jumpToast);
+        });
+      } else {
+        restoreReadingPosition(kind, d.date);
+      }
+      updateProgress();
+
+      if (state.pendingJump) {
+        var jump = state.pendingJump;
+        state.pendingJump = null;
+        requestAnimationFrame(function () { jumpTo(jump); });
+      }
+    }
+
+    async function renderArchive(kind) {
+      var c = cfg(kind);
+      if (!state[c.listKey].length || Date.now() - state[c.listAtKey] > LIST_TTL) {
+        showSkeleton();
+        try { await list(kind, true); } catch (err) { showError(err); return; }
+      }
+      document.title = c.archiveDocTitle;
+      setContext(c.archiveTitle + " · " + state[c.listKey].length + " 期");
+      els.main.innerHTML = pageHTML(kind);
+      state.archiveFilter = "";
+      renderIssueList();
+    }
+
+    async function openDoc(kind, next) {
+      var c = cfg(kind);
+      state.sidebarScope = kind;
+      if (kind === "weekly") {
+        showSkeleton();
+        try { await ensure(kind); } catch (err) { showError(err); return; }
+      } else if (!state[c.listKey].length || Date.now() - state[c.listAtKey] > LIST_TTL) {
+        showSkeleton();
+        try { await list(kind, true); } catch (err) { showError(err); return; }
+      }
+      var date = next.date || (state[c.listKey][0] && state[c.listKey][0].date);
+      if (!date) {
+        if (kind === "weekly") {
+          showWeeklyEmpty();
+          renderIssueList();
+        } else {
+          showEmpty();
+        }
+        return;
+      }
+      if (!next.date) {
+        try { history.replaceState(null, "", c.hashBase + date); } catch (e) { /* ignore */ }
+        state.route = { view: c.view, date: date };
+      }
+      await renderDoc(kind, date);
+    }
+
+    async function refresh(kind) {
+      var c = cfg(kind);
+      var doc = state[c.docKey];
+      var date = state.route.date || (doc && doc.date);
+      if (!date) return;
+      state[c.docAtKey] = 0;
+      await renderDoc(kind, date, true);
+    }
+
+    return {
+      list: list,
+      ensure: ensure,
+      renderDoc: renderDoc,
+      renderArchive: renderArchive,
+      openDoc: openDoc,
+      refresh: refresh,
+      filteredListHTML: filteredListHTML
+    };
+  })();
 
   function readKey(date, kind) {
     return (kind === "weekly" ? "weekly:" : "daily:") + date;
@@ -479,9 +918,7 @@
       return state.presetTags;
     }
     try {
-      var res = await fetch("/api/tags", { cache: "no-store" });
-      if (!res.ok) throw new Error("获取标签失败（" + res.status + "）");
-      var data = await res.json();
+      var data = await api.endpoints.getTags();
       state.presetTags = Array.isArray(data.preset) ? data.preset : [];
       state.presetDeleted = Array.isArray(data.deleted) ? data.deleted : [];
       state.presetTagsAt = Date.now();
@@ -513,7 +950,7 @@
   }
 
   function readDotHTML(cls, date, kind) {
-    if (STATIC_SITE) return "";
+    if (!api.can("read-state")) return "";
     var read = isRead(date, kind);
     return '<span class="' + cls + (read ? " is-read" : "") + '" aria-hidden="true"></span>' +
       (read ? "" : '<span class="visually-hidden">未读</span>');
@@ -524,7 +961,7 @@
   }
 
   function readToggleHTML(date, kind) {
-    if (STATIC_SITE) return "";
+    if (!api.can("read-state")) return "";
     var read = isRead(date, kind);
     var hint = readHint(read);
     return (
@@ -549,8 +986,8 @@
   function refreshArchiveBody() {
     var body = $("#archiveBody");
     if (!body) return;
-    if (state.route.view === "archive") body.innerHTML = archiveListHTML(archiveFiltered());
-    else if (state.route.view === "weeklies") body.innerHTML = weeklyArchiveListHTML(weeklyArchiveFiltered());
+    if (state.route.view === "archive") body.innerHTML = reports.filteredListHTML("daily");
+    else if (state.route.view === "weeklies") body.innerHTML = reports.filteredListHTML("weekly");
   }
 
   async function toggleRead(btn) {
@@ -566,13 +1003,7 @@
     refreshArchiveBody();
     btn.disabled = true;
     try {
-      var res = await fetch("/api/read", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ kind: kind, date: date, read: nextRead })
-      });
-      var data = await res.json().catch(function () { return {}; });
-      if (!res.ok) throw new Error(data.error || "切换失败（" + res.status + "）");
+      var data = await api.endpoints.setRead({ kind: kind, date: date, read: nextRead });
       var serverRead = data.read === true;
       setRead(date, serverRead, kind);
       if (serverRead) clearReadingPosition(kind, date);
@@ -589,36 +1020,6 @@
     } finally {
       btn.disabled = false;
     }
-  }
-
-  async function loadReport(date, force) {
-    if (!force && state.report && state.report.date === date && Date.now() - state.reportAt < REPORT_TTL) {
-      return state.report;
-    }
-    var res = await fetch("/api/report/" + encodeURIComponent(date), { cache: "no-store" });
-    if (res.status === 404) {
-      var err = new Error("没有这一期日报");
-      err.notFound = true;
-      throw err;
-    }
-    if (!res.ok) throw new Error("读取日报失败（" + res.status + "）");
-    var data = await res.json();
-    return data.report;
-  }
-
-  async function loadWeekly(date, force) {
-    if (!force && state.weekly && state.weekly.date === date && Date.now() - state.weeklyAt < REPORT_TTL) {
-      return state.weekly;
-    }
-    var res = await fetch("/api/weekly/" + encodeURIComponent(date), { cache: "no-store" });
-    if (res.status === 404) {
-      var err = new Error("没有这一期周报");
-      err.notFound = true;
-      throw err;
-    }
-    if (!res.ok) throw new Error("读取周报失败（" + res.status + "）");
-    var data = await res.json();
-    return data.report;
   }
 
   /* ------------------------------------------------------------ topbar context */
@@ -655,8 +1056,6 @@
   ];
   var REASON_MAX = 500;
   var SUGGESTION_MAX = 1000;
-  var deleteConfirmTimer = 0;
-  var fbDeleteTimer = 0;
   var THUMB_DOWN_SVG =
     '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" ' +
     'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">' +
@@ -719,7 +1118,7 @@
   }
 
   function favoriteButtonHTML(itemId) {
-    if (STATIC_SITE) return "";
+    if (!api.can("favorites")) return "";
     var fav = !!favoriteFor(itemId);
     var hint = fav ? "已收藏，点击取消收藏" : "收藏这条，之后可在「收藏」页查看";
     return (
@@ -735,7 +1134,7 @@
     var rowAttrs =
       ' data-item-id="' + esc(itemId) + '" data-item-title="' + esc(title || "") +
       '" data-section="' + esc(section || "") + '"';
-    if (STATIC_SITE) {
+    if (!api.can("item-feedback")) {
       // 只读站点不显示反馈入口，但分享是阅读行为，仍然保留。
       return '<div class="item-actions"' + rowAttrs + ">" + share + "</div>";
     }
@@ -794,7 +1193,7 @@
   }
 
   function suggestionBoxHTML(kind) {
-    if (STATIC_SITE) return "";
+    if (!api.can("suggestions")) return "";
     var weekly = kind === "weekly";
     var label = weekly ? "周报" : "日报";
     var placeholder = weekly
@@ -874,19 +1273,13 @@
     btn.disabled = true;
     btn.textContent = "提交中…";
     try {
-      var res = await fetch("/api/feedback", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          type: "not_interested",
-          kind: kind,
-          date: doc.date,
-          itemId: row.dataset.itemId,
-          reason: reason
-        })
-      });
-      var data = await res.json().catch(function () { return {}; });
-      if (!res.ok) throw new Error(data.error || "提交失败（" + res.status + "）");
+      var data = await api.endpoints.addFeedback({
+        type: "not_interested",
+        kind: kind,
+        date: doc.date,
+        itemId: row.dataset.itemId,
+        reason: reason
+      }, "提交失败");
       pushFeedbackRecord(data.feedback);
       var itemId = row.dataset.itemId;
       var title = row.dataset.itemTitle;
@@ -901,32 +1294,51 @@
     }
   }
 
-  function armDeleteConfirm(btn) {
-    if (!btn) return;
-    btn.dataset.confirm = "1";
-    btn.classList.add("confirming");
-    btn.textContent = "确认撤销？";
-    btn.title = "再点一次即删除这条反馈；4 秒内没有再次点击会自动取消";
-    clearTimeout(deleteConfirmTimer);
-    deleteConfirmTimer = setTimeout(function () { disarmDeleteConfirm(btn); }, 4000);
+  // 二次确认按钮：点一次进入确认态，4 秒没有再次点击自动恢复；反馈表单与反馈汇总共用。
+  function makeConfirmButton(options) {
+    var timer = 0;
+    function disarm(btn) {
+      if (!btn) return;
+      clearTimeout(timer);
+      btn.dataset.confirm = "0";
+      btn.classList.remove("confirming");
+      btn.textContent = options.idleText;
+      btn.title = options.idleTitle;
+      btn.disabled = false;
+    }
+    function arm(btn) {
+      if (!btn) return;
+      btn.dataset.confirm = "1";
+      btn.classList.add("confirming");
+      btn.textContent = options.armText;
+      btn.title = options.armTitle;
+      clearTimeout(timer);
+      timer = setTimeout(function () { disarm(btn); }, 4000);
+    }
+    function clear() { clearTimeout(timer); }
+    return { arm: arm, disarm: disarm, clear: clear };
   }
 
-  function disarmDeleteConfirm(btn) {
-    if (!btn) return;
-    clearTimeout(deleteConfirmTimer);
-    btn.dataset.confirm = "0";
-    btn.classList.remove("confirming");
-    btn.textContent = "撤销反馈";
-    btn.title = "删除这条不感兴趣反馈，之后不会再用它调整选题";
-    btn.disabled = false;
-  }
+  var feedbackFormConfirm = makeConfirmButton({
+    armText: "确认撤销？",
+    armTitle: "再点一次即删除这条反馈；4 秒内没有再次点击会自动取消",
+    idleText: "撤销反馈",
+    idleTitle: "删除这条不感兴趣反馈，之后不会再用它调整选题"
+  });
+
+  var feedbackPageConfirm = makeConfirmButton({
+    armText: "确认删除？",
+    armTitle: "再点一次即删除这条反馈；4 秒内没有再次点击会自动取消",
+    idleText: "删除",
+    idleTitle: "删除这条反馈，删除后不再用于调整后续内容"
+  });
 
   async function undoFeedback(row, btn, form) {
     var doc = currentDoc();
     var kind = currentKind();
     if (!doc || !doc.date) {
       toast("页面状态已变化，请刷新后重试");
-      disarmDeleteConfirm(btn);
+      feedbackFormConfirm.disarm(btn);
       return;
     }
     var itemId = row.dataset.itemId;
@@ -935,23 +1347,19 @@
     btn.disabled = true;
     btn.textContent = "撤销中…";
     try {
-      var res = await fetch("/api/feedback", {
-        method: "DELETE",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ kind: kind, date: doc.date, itemId: itemId })
-      });
-      var data = await res.json().catch(function () { return {}; });
-      if (!res.ok) throw new Error(data.error || "撤销失败（" + res.status + "）");
+      await api.endpoints.deleteFeedback(
+        { kind: kind, date: doc.date, itemId: itemId }, "撤销失败"
+      );
       state.feedback = (state.feedback || []).filter(function (f) {
         return !(f && f.itemId === itemId && f.type === "not_interested");
       });
       syncFeedbackMap();
-      clearTimeout(deleteConfirmTimer);
+      feedbackFormConfirm.clear();
       if (form) form.remove();
       row.outerHTML = feedbackActionHTML(itemId, title, section);
       toast("已撤销，这条不再作为不感兴趣反馈");
     } catch (err) {
-      disarmDeleteConfirm(btn);
+      feedbackFormConfirm.disarm(btn);
       toast((err && err.message) || "撤销失败，请稍后重试");
     }
   }
@@ -976,13 +1384,9 @@
     btn.disabled = true;
     btn.textContent = "提交中…";
     try {
-      var res = await fetch("/api/feedback", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ type: "suggestion", kind: kind, date: doc.date, reason: reason })
-      });
-      var data = await res.json().catch(function () { return {}; });
-      if (!res.ok) throw new Error(data.error || "提交失败（" + res.status + "）");
+      await api.endpoints.addFeedback(
+        { type: "suggestion", kind: kind, date: doc.date, reason: reason }, "提交失败"
+      );
       input.value = "";
       if (errEl) errEl.textContent = "";
       var counter = $("#suggestionCount");
@@ -1010,18 +1414,15 @@
     var has = !!usefulFor(itemId);
     btn.disabled = true;
     try {
-      var res = await fetch("/api/feedback", {
-        method: has ? "DELETE" : "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          type: "useful",
-          kind: kind,
-          date: doc.date,
-          itemId: itemId
-        })
-      });
-      var data = await res.json().catch(function () { return {}; });
-      if (!res.ok) throw new Error(data.error || "操作失败（" + res.status + "）");
+      var payload = {
+        type: "useful",
+        kind: kind,
+        date: doc.date,
+        itemId: itemId
+      };
+      var data = has
+        ? await api.endpoints.deleteFeedback(payload, "操作失败")
+        : await api.endpoints.addFeedback(payload, "操作失败");
       if (has) {
         state.feedback = (state.feedback || []).filter(function (f) {
           return !(f && f.type === "useful" && f.itemId === itemId);
@@ -1055,18 +1456,12 @@
     var next = !favoriteFor(itemId);
     btn.disabled = true;
     try {
-      var res = await fetch("/api/favorites", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          kind: kind,
-          date: doc.date,
-          itemId: itemId,
-          favorite: next
-        })
-      });
-      var data = await res.json().catch(function () { return {}; });
-      if (!res.ok) throw new Error(data.error || "操作失败（" + res.status + "）");
+      var data = await api.endpoints.setFavorite({
+        kind: kind,
+        date: doc.date,
+        itemId: itemId,
+        favorite: next
+      }, "操作失败");
       state.favorites = (state.favorites || []).filter(function (f) {
         return !(f && f.itemId === itemId);
       });
@@ -1087,285 +1482,329 @@
     }
   }
 
-  function onMainClick(e) {
-    var tfOpen = e.target.closest("[data-tf-open]");
-    if (tfOpen) {
-      openTagFilterSheet();
-      return;
+  /* ------------------------------------------------------------ widgets */
+  // 每个交互区域一个 widget module：只暴露窄接口（handleClick/handleInput/handleKeydown），
+  // 由下方统一的委托监听按注册顺序分派；模块内部只关心自己的 DOM 约定与 data-* 属性。
+  var tagFilterWidget = {
+    open: openTagFilterSheet,
+    close: closeTagFilterSheet,
+    handleClick: function (e) {
+      if (e.target.closest("[data-tf-open]")) { tagFilterWidget.open(); return true; }
+      if (e.target.closest("[data-tf-close]")) { tagFilterWidget.close(); return true; }
+      var mode = e.target.closest("[data-tf-mode]");
+      if (mode) {
+        var row = mode.closest("[data-tag]");
+        if (row) setTagFilterMode(row.getAttribute("data-tag"), mode.getAttribute("data-tf-mode"));
+        return true;
+      }
+      if (e.target.closest("[data-tf-clear]")) { clearTagFilter(); return true; }
+      return false;
     }
-    if (e.target.closest("[data-tf-close]")) {
-      closeTagFilterSheet();
-      return;
+  };
+
+  var feedbackPageWidget = {
+    handleClick: function (e) {
+      var typeBtn = e.target.closest("[data-fb-type]");
+      if (typeBtn) {
+        state.feedbackType = typeBtn.dataset.fbType || "all";
+        paintFeedbackList();
+        return true;
+      }
+      var kindBtn = e.target.closest("[data-fb-kind]");
+      if (kindBtn) {
+        state.feedbackKind = kindBtn.dataset.fbKind || "all";
+        paintFeedbackList();
+        return true;
+      }
+      var jump = e.target.closest(".fb-jump");
+      if (jump) { openFeedbackSource(jump); return true; }
+      var del = e.target.closest(".fb-del");
+      if (del) { handleFbDelete(del); return true; }
+      return false;
     }
-    var tfMode = e.target.closest("[data-tf-mode]");
-    if (tfMode) {
-      var tfRow = tfMode.closest("[data-tag]");
-      if (tfRow) setTagFilterMode(tfRow.getAttribute("data-tag"), tfMode.getAttribute("data-tf-mode"));
-      return;
-    }
-    if (e.target.closest("[data-tf-clear]")) {
-      clearTagFilter();
-      return;
-    }
-    var fbTypeBtn = e.target.closest("[data-fb-type]");
-    if (fbTypeBtn) {
-      state.feedbackType = fbTypeBtn.dataset.fbType || "all";
-      paintFeedbackList();
-      return;
-    }
-    var fbKindBtn = e.target.closest("[data-fb-kind]");
-    if (fbKindBtn) {
-      state.feedbackKind = fbKindBtn.dataset.fbKind || "all";
-      paintFeedbackList();
-      return;
-    }
-    var fbJump = e.target.closest(".fb-jump");
-    if (fbJump) {
-      openFeedbackSource(fbJump);
-      return;
-    }
-    var fbDel = e.target.closest(".fb-del");
-    if (fbDel) {
-      handleFbDelete(fbDel);
-      return;
-    }
-    var tagEdit = e.target.closest(".tag-edit");
-    if (tagEdit) {
-      if (STATIC_SITE) return;
-      var tagRow = tagEdit.closest(".item-tags");
-      if (tagRow) toggleTagEditor(tagRow);
-      return;
-    }
-    var displayChip = e.target.closest(".item-tags .tag-chip");
-    if (displayChip) {
-      if (STATIC_SITE) return;
-      var chipRow = displayChip.closest(".item-tags");
-      if (chipRow) toggleTagEditor(chipRow);
-      return;
-    }
-    var tagForm = e.target.closest(".tag-form");
-    if (tagForm) {
+  };
+
+  var tagEditorWidget = {
+    handleClick: function (e) {
+      var tagEdit = e.target.closest(".tag-edit");
+      if (tagEdit) {
+        if (api.can("tag-edit")) {
+          var row = tagEdit.closest(".item-tags");
+          if (row) toggleTagEditor(row);
+        }
+        return true;
+      }
+      var displayChip = e.target.closest(".item-tags .tag-chip");
+      if (displayChip) {
+        if (api.can("tag-edit")) {
+          var chipRow = displayChip.closest(".item-tags");
+          if (chipRow) toggleTagEditor(chipRow);
+        }
+        return true;
+      }
+      var tagForm = e.target.closest(".tag-form");
+      if (!tagForm) return false;
       var removeChip = e.target.closest(".tag-chip.removable");
       if (removeChip) {
         removeChip.remove();
         ensureTagEmpty(tagForm);
         renderTagSuggestions(tagForm);
-        return;
+        return true;
       }
       var suggestRemove = e.target.closest(".tag-suggest-remove");
-      if (suggestRemove) {
-        removePresetFromEditor(suggestRemove.dataset.tag, tagForm);
-        return;
-      }
+      if (suggestRemove) { removePresetFromEditor(suggestRemove.dataset.tag, tagForm); return true; }
       var suggest = e.target.closest(".tag-suggest");
-      if (suggest) {
-        addTagToEditor(tagForm, suggest.dataset.tag);
-        return;
-      }
+      if (suggest) { addTagToEditor(tagForm, suggest.dataset.tag); return true; }
       if (e.target.closest(".tag-add")) {
         var tagInput = tagForm.querySelector(".tag-input");
         if (tagInput && addTagToEditor(tagForm, tagInput.value)) tagInput.value = "";
-        return;
+        return true;
       }
-      if (e.target.closest(".tag-cancel")) {
-        closeTagEditor(tagForm);
-        return;
+      if (e.target.closest(".tag-cancel")) { closeTagEditor(tagForm); return true; }
+      if (e.target.closest(".tag-save")) { saveItemTags(tagForm); return true; }
+      return true; // 原实现中 tag-form 内未匹配的点击不会再落入后续条目操作
+    },
+    handleKeydown: function (e) {
+      var input = e.target.closest ? e.target.closest(".tag-input") : null;
+      var form = input && input.closest(".tag-form");
+      if (form && (e.key === "Enter" || e.key === "Return")) {
+        e.preventDefault();
+        if (addTagToEditor(form, input.value)) {
+          input.value = "";
+          input.focus();
+        }
+        return true;
       }
-      if (e.target.closest(".tag-save")) {
-        saveItemTags(tagForm);
-        return;
-      }
-    }
-    if (e.target.closest("#tagAddBtn")) {
-      addPresetFromPage();
-      return;
-    }
-    var colorOpen = e.target.closest(".tag-color-open");
-    if (colorOpen) {
-      toggleTagColorPicker(colorOpen.dataset.tag);
-      return;
-    }
-    var colorSwatch = e.target.closest(".tag-color-swatch") || e.target.closest(".tag-color-reset");
-    if (colorSwatch) {
-      saveTagColor(colorSwatch.dataset.tag, colorSwatch.dataset.color || "");
-      return;
-    }
-    var tagRename = e.target.closest(".tag-rename");
-    if (tagRename) {
-      startRenameTag(tagRename.dataset.tag);
-      return;
-    }
-    if (e.target.closest(".tag-rename-save")) {
-      saveTagRename();
-      return;
-    }
-    if (e.target.closest(".tag-rename-cancel")) {
-      cancelRenameTag();
-      return;
-    }
-    var tagDel = e.target.closest(".tag-del");
-    if (tagDel) {
-      deletePresetTag(tagDel.dataset.tag);
-      return;
-    }
-    var tagRestore = e.target.closest(".tag-restore");
-    if (tagRestore) {
-      restorePresetTag(tagRestore.dataset.tag);
-      return;
-    }
-    var readBtn = e.target.closest(".read-toggle");
-    if (readBtn) {
-      toggleRead(readBtn);
-      return;
-    }
-    var shareBtn = e.target.closest(".share-btn");
-    if (shareBtn) {
-      shareItem(shareBtn.closest(".item-actions"));
-      return;
-    }
-    var favRemoveBtn = e.target.closest("[data-fav-remove]");
-    if (favRemoveBtn) {
-      removeFavorite(favRemoveBtn);
-      return;
-    }
-    var feedbackBtn = e.target.closest(".feedback-btn");
-    if (feedbackBtn) {
-      var row = feedbackBtn.closest(".item-actions");
-      if (!row) return;
-      if (feedbackBtn.getAttribute("data-act") === "useful") {
-        toggleUseful(row, feedbackBtn);
-        return;
-      }
-      if (feedbackBtn.getAttribute("data-act") === "favorite") {
-        toggleFavorite(row, feedbackBtn);
-        return;
-      }
-      var next = row.nextElementSibling;
-      if (next && next.classList.contains("feedback-form")) closeFeedbackForm(row);
-      else openFeedbackForm(row);
-      return;
-    }
-    var deleteBtn = e.target.closest(".feedback-delete");
-    if (deleteBtn) {
-      if (deleteBtn.dataset.confirm === "1") {
-        var deleteForm = deleteBtn.closest(".feedback-form");
-        var deleteRow = deleteForm && deleteForm.previousElementSibling;
-        if (deleteForm && deleteRow) undoFeedback(deleteRow, deleteBtn, deleteForm);
-      } else {
-        armDeleteConfirm(deleteBtn);
-      }
-      return;
-    }
-    var chip = e.target.closest(".feedback-chip");
-    if (chip) {
-      var form = chip.closest(".feedback-form");
-      var textarea = form && form.querySelector("textarea");
-      if (!textarea) return;
-      var text = chip.textContent.trim();
-      var cur = textarea.value.trim();
-      var picked = cur.split(/[；;]/).map(function (s) { return s.trim(); });
-      if (picked.indexOf(text) < 0) {
-        textarea.value = cur ? cur.replace(/[；;]\s*$/, "") + "；" + text : text;
-      }
-      textarea.focus();
-      try { textarea.setSelectionRange(textarea.value.length, textarea.value.length); } catch (err) { /* ignore */ }
-      formError(form, "");
-      var counter = form.querySelector(".feedback-count");
-      if (counter) counter.textContent = textarea.value.length + "/" + REASON_MAX;
-      return;
-    }
-    var cancel = e.target.closest(".feedback-cancel");
-    if (cancel) {
-      var wrap = cancel.closest(".feedback-form");
-      var owner = wrap && wrap.previousElementSibling;
-      if (owner && owner.classList.contains("item-actions")) closeFeedbackForm(owner);
-      else if (wrap) wrap.remove();
-      return;
-    }
-    var submitBtn = e.target.closest(".feedback-submit");
-    if (submitBtn) {
-      var formEl = submitBtn.closest(".feedback-form");
-      var ownerRow = formEl && formEl.previousElementSibling;
-      if (formEl && ownerRow) submitItemFeedback(formEl, ownerRow);
-      return;
-    }
-    if (e.target.closest("#suggestionSubmit")) {
-      submitSuggestion();
-      return;
-    }
-  }
-
-  function onMainInput(e) {
-    var textarea = e.target.closest ? e.target.closest(".feedback-textarea") : null;
-    if (!textarea) return;
-    var form = textarea.closest(".feedback-form") || textarea.closest(".feedback-box");
-    if (!form) return;
-    var counter = form.querySelector(".feedback-count");
-    var max = Number(textarea.getAttribute("maxlength")) || (form.id === "suggestionBox" ? SUGGESTION_MAX : REASON_MAX);
-    if (counter) counter.textContent = textarea.value.length + "/" + max;
-    if (form.classList.contains("feedback-form")) formError(form, "");
-    else if (form.id === "suggestionBox") {
-      var errEl = $("#suggestionError");
-      if (errEl) errEl.textContent = "";
-    }
-  }
-
-  function onMainKeydown(e) {
-    var renameInputEl = e.target.closest ? e.target.closest(".tag-rename-input") : null;
-    if (renameInputEl && (e.key === "Enter" || e.key === "Return")) {
-      e.preventDefault();
-      saveTagRename();
-      return;
-    }
-    if (renameInputEl && e.key === "Escape") {
-      e.preventDefault();
-      cancelRenameTag();
-      return;
-    }
-    var tagInputEl = e.target.closest ? e.target.closest(".tag-input") : null;
-    if (tagInputEl && (e.key === "Enter" || e.key === "Return")) {
-      e.preventDefault();
-      if (tagInputEl.id === "tagAddInput") {
-        addPresetFromPage();
-      } else {
-        var tagFormEl = tagInputEl.closest(".tag-form");
-        if (tagFormEl && addTagToEditor(tagFormEl, tagInputEl.value)) {
-          tagInputEl.value = "";
-          tagInputEl.focus();
+      if (e.key === "Escape") {
+        var openTagForm = e.target.closest ? e.target.closest(".tag-form") : null;
+        if (openTagForm) {
+          e.preventDefault();
+          closeTagEditor(openTagForm);
+          return true;
         }
       }
-      return;
+      return false;
     }
-    if (e.key === "Escape") {
-      var openTagForm = e.target.closest ? e.target.closest(".tag-form") : null;
-      if (openTagForm) {
+  };
+
+  var tagManagerWidget = {
+    handleClick: function (e) {
+      if (e.target.closest("#tagAddBtn")) { addPresetFromPage(); return true; }
+      var colorOpen = e.target.closest(".tag-color-open");
+      if (colorOpen) { toggleTagColorPicker(colorOpen.dataset.tag); return true; }
+      var colorSwatch = e.target.closest(".tag-color-swatch") || e.target.closest(".tag-color-reset");
+      if (colorSwatch) {
+        saveTagColor(colorSwatch.dataset.tag, colorSwatch.dataset.color || "");
+        return true;
+      }
+      var rename = e.target.closest(".tag-rename");
+      if (rename) { startRenameTag(rename.dataset.tag); return true; }
+      if (e.target.closest(".tag-rename-save")) { saveTagRename(); return true; }
+      if (e.target.closest(".tag-rename-cancel")) { cancelRenameTag(); return true; }
+      var del = e.target.closest(".tag-del");
+      if (del) { deletePresetTag(del.dataset.tag); return true; }
+      var restore = e.target.closest(".tag-restore");
+      if (restore) { restorePresetTag(restore.dataset.tag); return true; }
+      return false;
+    },
+    handleKeydown: function (e) {
+      var renameInput = e.target.closest ? e.target.closest(".tag-rename-input") : null;
+      if (renameInput && (e.key === "Enter" || e.key === "Return")) {
         e.preventDefault();
-        closeTagEditor(openTagForm);
-        return;
+        saveTagRename();
+        return true;
       }
-    }
-    var textarea = e.target.closest ? e.target.closest(".feedback-textarea") : null;
-    if (!textarea) return;
-    if (e.key === "Escape") {
-      var form = textarea.closest(".feedback-form");
-      if (form) {
+      if (renameInput && e.key === "Escape") {
         e.preventDefault();
-        var row = form.previousElementSibling;
-        if (row && row.classList.contains("item-actions")) closeFeedbackForm(row);
+        cancelRenameTag();
+        return true;
       }
-      return;
+      var addInput = e.target.closest ? e.target.closest("#tagAddInput") : null;
+      if (addInput && (e.key === "Enter" || e.key === "Return")) {
+        e.preventDefault();
+        addPresetFromPage();
+        return true;
+      }
+      return false;
     }
-    if ((e.metaKey || e.ctrlKey) && (e.key === "Enter" || e.key === "Return")) {
-      e.preventDefault();
-      var feedbackForm = textarea.closest(".feedback-form");
-      if (feedbackForm) {
-        var owner = feedbackForm.previousElementSibling;
-        if (owner) submitItemFeedback(feedbackForm, owner);
-      } else {
-        submitSuggestion();
+  };
+
+  var readWidget = {
+    handleClick: function (e) {
+      var btn = e.target.closest(".read-toggle");
+      if (btn) { toggleRead(btn); return true; }
+      return false;
+    }
+  };
+
+  var shareWidget = {
+    handleClick: function (e) {
+      var shareBtn = e.target.closest(".share-btn");
+      if (shareBtn) {
+        shareItem(shareBtn.closest(".item-actions"));
+        return true;
       }
+      if (e.target.closest("#btnShare")) { shareCurrent(); return true; }
+      return false;
+    }
+  };
+
+  var favoriteWidget = {
+    handleClick: function (e) {
+      var favRemoveBtn = e.target.closest("[data-fav-remove]");
+      if (favRemoveBtn) { removeFavorite(favRemoveBtn); return true; }
+      var favBtn = e.target.closest('.feedback-btn[data-act="favorite"]');
+      if (favBtn) {
+        var row = favBtn.closest(".item-actions");
+        if (row) toggleFavorite(row, favBtn);
+        return true;
+      }
+      return false;
+    }
+  };
+
+  var itemActionsWidget = {
+    handleClick: function (e) {
+      var feedbackBtn = e.target.closest(".feedback-btn");
+      if (feedbackBtn) {
+        var row = feedbackBtn.closest(".item-actions");
+        if (!row) return true;
+        var act = feedbackBtn.getAttribute("data-act");
+        if (act === "useful") { toggleUseful(row, feedbackBtn); return true; }
+        var next = row.nextElementSibling;
+        if (next && next.classList.contains("feedback-form")) closeFeedbackForm(row);
+        else openFeedbackForm(row);
+        return true;
+      }
+      var deleteBtn = e.target.closest(".feedback-delete");
+      if (deleteBtn) {
+        if (deleteBtn.dataset.confirm === "1") {
+          var deleteForm = deleteBtn.closest(".feedback-form");
+          var deleteRow = deleteForm && deleteForm.previousElementSibling;
+          if (deleteForm && deleteRow) undoFeedback(deleteRow, deleteBtn, deleteForm);
+        } else {
+          feedbackFormConfirm.arm(deleteBtn);
+        }
+        return true;
+      }
+      var chip = e.target.closest(".feedback-chip");
+      if (chip) {
+        var form = chip.closest(".feedback-form");
+        var textarea = form && form.querySelector("textarea");
+        if (!textarea) return true;
+        var text = chip.textContent.trim();
+        var cur = textarea.value.trim();
+        var picked = cur.split(/[；;]/).map(function (s) { return s.trim(); });
+        if (picked.indexOf(text) < 0) {
+          textarea.value = cur ? cur.replace(/[；;]\s*$/, "") + "；" + text : text;
+        }
+        textarea.focus();
+        try { textarea.setSelectionRange(textarea.value.length, textarea.value.length); } catch (err) { /* ignore */ }
+        formError(form, "");
+        var counter = form.querySelector(".feedback-count");
+        if (counter) counter.textContent = textarea.value.length + "/" + REASON_MAX;
+        return true;
+      }
+      var cancel = e.target.closest(".feedback-cancel");
+      if (cancel) {
+        var wrap = cancel.closest(".feedback-form");
+        var owner = wrap && wrap.previousElementSibling;
+        if (owner && owner.classList.contains("item-actions")) closeFeedbackForm(owner);
+        else if (wrap) wrap.remove();
+        return true;
+      }
+      var submitBtn = e.target.closest(".feedback-submit");
+      if (submitBtn) {
+        var formEl = submitBtn.closest(".feedback-form");
+        var ownerRow = formEl && formEl.previousElementSibling;
+        if (formEl && ownerRow) submitItemFeedback(formEl, ownerRow);
+        return true;
+      }
+      if (e.target.closest("#suggestionSubmit")) { submitSuggestion(); return true; }
+      return false;
+    },
+    handleInput: function (e) {
+      var textarea = e.target.closest ? e.target.closest(".feedback-textarea") : null;
+      if (!textarea) return false;
+      var form = textarea.closest(".feedback-form") || textarea.closest(".feedback-box");
+      if (!form) return true;
+      var counter = form.querySelector(".feedback-count");
+      var max = Number(textarea.getAttribute("maxlength")) ||
+        (form.id === "suggestionBox" ? SUGGESTION_MAX : REASON_MAX);
+      if (counter) counter.textContent = textarea.value.length + "/" + max;
+      if (form.classList.contains("feedback-form")) formError(form, "");
+      else if (form.id === "suggestionBox") {
+        var errEl = $("#suggestionError");
+        if (errEl) errEl.textContent = "";
+      }
+      return true;
+    },
+    handleKeydown: function (e) {
+      var textarea = e.target.closest ? e.target.closest(".feedback-textarea") : null;
+      if (!textarea) return false;
+      if (e.key === "Escape") {
+        var form = textarea.closest(".feedback-form");
+        if (form) {
+          e.preventDefault();
+          var row = form.previousElementSibling;
+          if (row && row.classList.contains("item-actions")) closeFeedbackForm(row);
+        }
+        return true;
+      }
+      if ((e.metaKey || e.ctrlKey) && (e.key === "Enter" || e.key === "Return")) {
+        e.preventDefault();
+        var feedbackForm = textarea.closest(".feedback-form");
+        if (feedbackForm) {
+          var owner = feedbackForm.previousElementSibling;
+          if (owner) submitItemFeedback(feedbackForm, owner);
+        } else {
+          submitSuggestion();
+        }
+        return true;
+      }
+      return true;
+    }
+  };
+
+  var archivePageWidget = {
+    handleInput: function (e) {
+      var input = e.target.closest ? e.target.closest("#archiveFilter") : null;
+      if (!input) return false;
+      state.archiveFilter = input.value;
+      var body = $("#archiveBody");
+      if (body) {
+        var kind = state.route.view === "weeklies" ? "weekly" : "daily";
+        body.innerHTML = reports.filteredListHTML(kind);
+      }
+      return true;
+    }
+  };
+
+  var errorStateWidget = {
+    handleClick: function (e) {
+      if (e.target.closest("#btnRetry")) { route(); return true; }
+      return false;
+    }
+  };
+
+  var clickWidgets = [
+    tagFilterWidget, feedbackPageWidget, tagEditorWidget, tagManagerWidget,
+    readWidget, shareWidget, favoriteWidget, itemActionsWidget, errorStateWidget
+  ];
+  var inputWidgets = [archivePageWidget, itemActionsWidget];
+  var keydownWidgets = [tagManagerWidget, tagEditorWidget, itemActionsWidget];
+
+  // 唯一的主区域委托监听：按注册顺序交给各 widget module，第一个命中并返回 true 的生效。
+  function dispatchWidget(modules, method, e) {
+    if (!e.target || !e.target.closest) return;
+    for (var i = 0; i < modules.length; i += 1) {
+      var handler = modules[i][method];
+      if (typeof handler === "function" && handler(e) === true) return;
     }
   }
+  function onMainClick(e) { dispatchWidget(clickWidgets, "handleClick", e); }
+  function onMainInput(e) { dispatchWidget(inputWidgets, "handleInput", e); }
+  function onMainKeydown(e) { dispatchWidget(keydownWidgets, "handleKeydown", e); }
 
   /* ------------------------------------------------------------ tags */
   function findItemById(itemId) {
@@ -1435,7 +1874,7 @@
       return '<span class="tag-chip' + tintClass(itemTagColor(t, item)) + '" data-tag="' +
         esc(t) + '">' + esc(t) + "</span>";
     }).join("");
-    if (STATIC_SITE) {
+    if (!api.can("tag-edit")) {
       return chips ? '<div class="item-tags" data-item-id="' + esc(item.id) + '">' + chips + "</div>" : "";
     }
     return (
@@ -1483,13 +1922,7 @@
       "它不会再作为预设建议出现，整理任务也不会自动加回；已经加到条目上的标签不受影响。"
     )) return;
     try {
-      var res = await fetch("/api/tags", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "delete", name: name })
-      });
-      var data = await res.json().catch(function () { return {}; });
-      if (!res.ok) throw new Error(data.error || "移除失败（" + res.status + "）");
+      var data = await api.endpoints.tagAction({ action: "delete", name: name }, "移除失败");
       state.presetTags = data.preset || [];
       state.presetDeleted = data.deleted || [];
       state.presetTagsAt = Date.now();
@@ -1606,18 +2039,12 @@
     btn.disabled = true;
     btn.textContent = "保存中…";
     try {
-      var res = await fetch("/api/tags/item", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          kind: kind,
-          date: doc.date,
-          itemId: row.dataset.itemId,
-          tags: editorTags(form)
-        })
-      });
-      var data = await res.json().catch(function () { return {}; });
-      if (!res.ok) throw new Error(data.error || "保存失败（" + res.status + "）");
+      var data = await api.endpoints.saveItemTags({
+        kind: kind,
+        date: doc.date,
+        itemId: row.dataset.itemId,
+        tags: editorTags(form)
+      }, "保存失败");
       if (Array.isArray(data.preset)) {
         state.presetTags = data.preset;
         state.presetTagsAt = Date.now();
@@ -1791,13 +2218,9 @@
   async function saveTagColor(name, color) {
     color = TAG_COLOR_IDS.indexOf(color) >= 0 ? color : "";
     try {
-      var res = await fetch("/api/tags", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "color", name: name, color: color })
-      });
-      var data = await res.json().catch(function () { return {}; });
-      if (!res.ok) throw new Error(data.error || "设置颜色失败（" + res.status + "）");
+      var data = await api.endpoints.tagAction(
+        { action: "color", name: name, color: color }, "设置颜色失败"
+      );
       state.presetTags = data.preset || [];
       state.presetDeleted = data.deleted || [];
       state.presetTagsAt = Date.now();
@@ -1835,13 +2258,9 @@
       saveBtn.textContent = "保存中…";
     }
     try {
-      var res = await fetch("/api/tags", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "rename", from: oldName, name: newName })
-      });
-      var data = await res.json().catch(function () { return {}; });
-      if (!res.ok) throw new Error(data.error || "改名失败（" + res.status + "）");
+      var data = await api.endpoints.tagAction(
+        { action: "rename", from: oldName, name: newName }, "改名失败"
+      );
       state.presetTags = data.preset || [];
       state.presetDeleted = data.deleted || [];
       state.presetTagsAt = Date.now();
@@ -1885,13 +2304,7 @@
       return;
     }
     try {
-      var res = await fetch("/api/tags", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "add", name: name })
-      });
-      var data = await res.json().catch(function () { return {}; });
-      if (!res.ok) throw new Error(data.error || "添加失败（" + res.status + "）");
+      var data = await api.endpoints.tagAction({ action: "add", name: name }, "添加失败");
       state.presetTags = data.preset || [];
       state.presetDeleted = data.deleted || [];
       state.presetTagsAt = Date.now();
@@ -1905,13 +2318,7 @@
   async function deletePresetTag(name) {
     if (!window.confirm("删除预设标签「" + name + "」？\n删除后整理任务不会再自动加回，可在「用户删除的标签」里恢复。")) return;
     try {
-      var res = await fetch("/api/tags", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "delete", name: name })
-      });
-      var data = await res.json().catch(function () { return {}; });
-      if (!res.ok) throw new Error(data.error || "删除失败（" + res.status + "）");
+      var data = await api.endpoints.tagAction({ action: "delete", name: name }, "删除失败");
       state.presetTags = data.preset || [];
       state.presetDeleted = data.deleted || [];
       state.presetTagsAt = Date.now();
@@ -1924,13 +2331,7 @@
 
   async function restorePresetTag(name) {
     try {
-      var res = await fetch("/api/tags", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "restore", name: name })
-      });
-      var data = await res.json().catch(function () { return {}; });
-      if (!res.ok) throw new Error(data.error || "恢复失败（" + res.status + "）");
+      var data = await api.endpoints.tagAction({ action: "restore", name: name }, "恢复失败");
       state.presetTags = data.preset || [];
       state.presetDeleted = data.deleted || [];
       state.presetTagsAt = Date.now();
@@ -1962,9 +2363,7 @@
     if (!force && state.feedbackSummary && Date.now() - state.feedbackSummaryAt < LIST_TTL) {
       return state.feedbackSummary;
     }
-    var res = await fetch("/api/feedback/summary", { cache: "no-store" });
-    if (!res.ok) throw new Error("获取反馈汇总失败（" + res.status + "）");
-    var data = await res.json();
+    var data = await api.endpoints.getFeedbackSummary();
     state.feedbackSummary = data;
     state.feedbackSummaryAt = Date.now();
     return data;
@@ -2052,7 +2451,7 @@
         "</p>";
     }
     var fbId = rec.id || "";
-    var delBtn = STATIC_SITE ? "" :
+    var delBtn = !api.can("feedback-delete") ? "" :
       '<button type="button" class="fb-del" data-fb-del="' + esc(fbId) + '"' +
       ' data-del-type="' + esc(type) + '" data-del-kind="' + kind + '"' +
       ' data-del-date="' + esc(rec.date || "") + '" data-del-item-id="' + esc(rec.itemId || "") + '"' +
@@ -2192,29 +2591,9 @@
     location.hash = (kind === "weekly" ? "#/weekly/" : "#/date/") + date;
   }
 
-  function disarmFbDelete(btn) {
-    if (!btn) return;
-    clearTimeout(fbDeleteTimer);
-    btn.dataset.confirm = "0";
-    btn.classList.remove("confirming");
-    btn.textContent = "删除";
-    btn.title = "删除这条反馈，删除后不再用于调整后续内容";
-    btn.disabled = false;
-  }
-
-  function armFbDelete(btn) {
-    if (!btn) return;
-    btn.dataset.confirm = "1";
-    btn.classList.add("confirming");
-    btn.textContent = "确认删除？";
-    btn.title = "再点一次即删除这条反馈；4 秒内没有再次点击会自动取消";
-    clearTimeout(fbDeleteTimer);
-    fbDeleteTimer = setTimeout(function () { disarmFbDelete(btn); }, 4000);
-  }
-
   async function handleFbDelete(btn) {
     if (btn.dataset.confirm !== "1") {
-      armFbDelete(btn);
+      feedbackPageConfirm.arm(btn);
       return;
     }
     if (btn.disabled) return;
@@ -2228,19 +2607,13 @@
       itemId: btn.dataset.delItemId || ""
     };
     try {
-      var res = await fetch("/api/feedback", {
-        method: "DELETE",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
-      });
-      var data = await res.json().catch(function () { return {}; });
-      if (!res.ok) throw new Error(data.error || "删除失败（" + res.status + "）");
-      clearTimeout(fbDeleteTimer);
+      await api.endpoints.deleteFeedback(payload, "删除失败");
+      feedbackPageConfirm.clear();
       await loadFeedbackSummary(true);
       paintFeedbackPage();
       toast("已删除这条反馈");
     } catch (err) {
-      disarmFbDelete(btn);
+      feedbackPageConfirm.disarm(btn);
       toast((err && err.message) || "删除失败，请稍后重试");
     }
   }
@@ -2384,28 +2757,6 @@
     );
   }
 
-  function reportHTML(d) {
-    return (
-      '<div class="doc">' +
-      '<div class="doc-body">' +
-      '<article class="markdown" id="docBody">' + markdownHTML(d, { feedback: true }) + "</article>" +
-      suggestionBoxHTML("daily") +
-      footerHTML(d, "daily") +
-      "</div></div>"
-    );
-  }
-
-  function weeklyHTML(d) {
-    return (
-      '<div class="doc">' +
-      '<div class="doc-body">' +
-      '<article class="markdown" id="docBody">' + markdownHTML(d, { feedback: true }) + "</article>" +
-      suggestionBoxHTML("weekly") +
-      footerHTML(d, "weekly") +
-      "</div></div>"
-    );
-  }
-
   /* ------------------------------------------------------------ sidebar */
   function currentScopeList() {
     return state.sidebarScope === "weekly" ? state.weeklies : state.reports;
@@ -2492,128 +2843,24 @@
     }
   }
 
-  /* ------------------------------------------------------------ pages */
-  function archiveListHTML(reports) {
-    if (!reports.length) return '<p class="page-empty">没有匹配的日报。</p>';
-    var groups = {};
-    reports.forEach(function (r) {
-      var m = r.date.slice(0, 7);
-      (groups[m] = groups[m] || []).push(r);
-    });
-    return Object.keys(groups).sort().reverse().map(function (m) {
-      var rows = groups[m].map(function (r) {
-        return (
-          '<a class="archive-row" href="#/date/' + r.date + '">' +
-          '<span class="archive-date">' + readDotHTML("archive-dot", r.date) + r.date + "</span>" +
-          '<span class="archive-title">' + esc((r.title || "AI 领域日报").replace(/\s*·\s*\d{4}.*$/, "")) + " · " + esc(r.weekday || "") + "</span>" +
-          '<span class="archive-meta">' + r.itemCount + " 条 · 约 " + r.readingMinutes + " 分钟</span>" +
-          "</a>"
-        );
-      }).join("");
-      return '<div class="month-title">' + monthCn(m) + " · " + groups[m].length + " 期</div>" +
-        '<div class="archive-list">' + rows + "</div>";
-    }).join("");
-  }
-
-  function archiveHTML() {
-    var total = state.reports.reduce(function (a, r) { return a + r.itemCount; }, 0);
-    var first = state.reports[state.reports.length - 1];
-    var last = state.reports[0];
-    var range = first && last ? first.date + " — " + last.date : "";
-    return (
-      '<div class="page">' +
-      "<h1>全部日报</h1>" +
-      '<p class="page-sub">' + state.reports.length + " 期 · " + total + " 条要点" + (range ? " · " + range : "") + "</p>" +
-      '<div class="page-search">' +
-      '<svg class="search-icon" viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="5"/><path d="m13 13 4 4"/></svg>' +
-      '<input id="archiveFilter" type="search" placeholder="筛选日期或标题…" autocomplete="off" aria-label="筛选日报" />' +
-      "</div>" +
-      '<div id="archiveBody">' + archiveListHTML(state.reports) + "</div>" +
-      "</div>"
-    );
-  }
-
-  function archiveFiltered() {
-    var q = (state.archiveFilter || "").trim().toLowerCase();
-    if (!q) return state.reports;
-    return state.reports.filter(function (r) {
-      return r.date.indexOf(q) >= 0 ||
-        (r.title || "").toLowerCase().indexOf(q) >= 0 ||
-        (r.lead || "").toLowerCase().indexOf(q) >= 0;
-    });
-  }
-
-  function weeklyArchiveListHTML(weeklies) {
-    if (!weeklies.length) {
-      return '<p class="page-empty">' + (state.weeklies.length
-        ? "没有匹配的周报。"
-        : "还没有周报。每周六的定时任务生成后会自动出现在这里。") + "</p>";
-    }
-    var groups = {};
-    weeklies.forEach(function (r) {
-      var m = r.date.slice(0, 7);
-      (groups[m] = groups[m] || []).push(r);
-    });
-    return Object.keys(groups).sort().reverse().map(function (m) {
-      var rows = groups[m].map(function (r) {
-        return (
-          '<a class="archive-row" href="#/weekly/' + r.date + '">' +
-          '<span class="archive-date">' + readDotHTML("archive-dot", r.date, "weekly") + r.date + "</span>" +
-          '<span class="archive-title">' + esc(r.weekLabel || r.title || "") + "</span>" +
-          '<span class="archive-meta">' + r.itemCount + " 条热点 · 约 " + r.readingMinutes + " 分钟</span>" +
-          "</a>"
-        );
-      }).join("");
-      return '<div class="month-title">' + monthCn(m) + " · " + groups[m].length + " 期</div>" +
-        '<div class="archive-list">' + rows + "</div>";
-    }).join("");
-  }
-
-  function weeklyArchiveFiltered() {
-    var q = (state.archiveFilter || "").trim().toLowerCase();
-    if (!q) return state.weeklies;
-    return state.weeklies.filter(function (r) {
-      return r.date.indexOf(q) >= 0 ||
-        (r.title || "").toLowerCase().indexOf(q) >= 0 ||
-        (r.weekLabel || "").toLowerCase().indexOf(q) >= 0 ||
-        (r.lead || "").toLowerCase().indexOf(q) >= 0;
-    });
-  }
-
-  function weeklyArchiveHTML() {
-    var total = state.weeklies.reduce(function (a, r) { return a + r.itemCount; }, 0);
-    var first = state.weeklies[state.weeklies.length - 1];
-    var last = state.weeklies[0];
-    var range = first && last ? first.date + " — " + last.date : "";
-    return (
-      '<div class="page">' +
-      "<h1>全部周报</h1>" +
-      '<p class="page-sub">' + state.weeklies.length + " 期 · " + total + " 条热点" +
-      (range ? " · " + range : "") + "。周报独立检索每周热门动态，不复述日报。</p>" +
-      '<div class="page-search">' +
-      '<svg class="search-icon" viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="5"/><path d="m13 13 4 4"/></svg>' +
-      '<input id="archiveFilter" type="search" placeholder="筛选日期、周区间或标题…" autocomplete="off" aria-label="筛选周报" />' +
-      "</div>" +
-      '<div id="archiveBody">' + weeklyArchiveListHTML(state.weeklies) + "</div>" +
-      "</div>"
-    );
-  }
-
   function aboutHTML() {
-    var local = !STATIC_SITE;
-    var intro = local
+    var live = api.can("live-content");
+    var intro = live
       ? "这是每日 AI 行业日报与每周热门动态周报的网页阅读版。Markdown 底稿分别放在 <code>日报/</code> 与 <code>周报/</code>，页面只负责渲染与导航，不改写原文。"
       : "这是每日 AI 行业日报与每周热门动态周报的网页阅读版，发布为只读静态站点；内容在每期生成后同步，页面只负责渲染与导航。";
-    var weekly = local
+    var weekly = live
       ? "周报不汇总近一周日报。它由独立任务按 <code>prompt/周报提示词.md</code> 重新检索覆盖期（最近一个完整结束的周六至周五，共 7 天）的公开热门动态，按影响力重新选题，写入 <code>周报/AI周报_YYYY-MM-DD.md</code>（文件日期为覆盖期最后一天，即周五）。左侧「周报」标签可切换浏览。"
       : "周报不汇总近一周日报。它由独立任务重新检索覆盖期（最近一个完整结束的周六至周五，共 7 天）的公开热门动态，按影响力重新选题。左侧「周报」标签可切换浏览。";
-    var flowLast = local
+    var flowLast = live
       ? "<li>落盘到 <code>日报/AI日报_YYYY-MM-DD.md</code>，本页读取目录即时生效。</li>"
       : "<li>成稿后由发布脚本同步到静态站点，本页显示最近一次发布的内容。</li>";
-    var generation = local
+    var generation = api.can("generation")
       ? "<h2>生成状态</h2><p>每日任务成稿后会写一条台账（自检结果、条数、耗时），下面显示最近记录与 7 天成败。</p>" +
         '<div id="genStatus" class="gen-status">正在读取生成台账…</div>'
       : "";
+    var hasWrites = api.can("item-feedback") || api.can("suggestions") ||
+      api.can("tag-edit") || api.can("tag-manage") || api.can("feedback-page") ||
+      api.can("read-state") || api.can("favorites");
     var reading = [
       "<li>左侧「日报档案」可切换日期；手机上点左上角菜单展开。</li>",
       "<li>手机上在任意页面从左向右滑动，也能打开侧边栏（等同点左上角菜单按钮）；侧边栏打开后向左滑动可收起。</li>",
@@ -2621,19 +2868,19 @@
       "<li>每期标题下方的「标签筛选」可按标签只看或排除条目；设置保存在本机，日报与周报通用。</li>",
       "<li>右上角切换深浅色；设置保存在本机浏览器。</li>",
       "<li>条目上的「有用 / 不感兴趣 / 收藏 / 分享」按钮默认靠右；点右上角「显示设置」可以改为靠左。设置保存在本机浏览器，日报与周报通用。</li>",
-      local
+      api.can("item-feedback") || api.can("suggestions")
         ? "<li>动态与重磅新闻等条目有「有用」和「不感兴趣」两个按钮（「今日速览 / 本周速览」和「值得跟踪的主线」不设按钮）：点赞「有用」会作为正向偏好，让后续多写同类内容；拇指向下表示「不感兴趣」，需填写原因。已反馈的条目点蓝色拇指进入修改表单，表单里的「撤销反馈」需二次确认。文末还能提交整期建议；反馈会用于优化后续日报与周报。</li>"
         : "",
-      local
+      api.can("tag-edit") || api.can("tag-manage")
         ? "<li>每条要点可加标签：报告生成时整理者会先选预设标签；你在条目上新增的标签会自动进入预设列表。标签建议右侧的 × 可把不合适分类的标签从待选列表移除（也可在「标签管理」里增删、改名、恢复），用户删除的标签不会被整理任务自动加回。</li>"
         : "",
-      local
+      api.can("feedback-page")
         ? "<li>侧栏「反馈」把写过的所有反馈汇到一处：生效条数、题材分布和可筛选清单，可跳回原条目修改或撤销。</li>"
         : "",
-      local
+      api.can("read-state")
         ? "<li>每期文末的「标为已读 / 已读」可切换已读状态；未读的期在左侧档案和「全部日报」页显示蓝色圆点。状态保存在服务端，刷新与换浏览器都会保留，默认未读。</li>"
         : "",
-      local
+      api.can("favorites")
         ? "<li>条目按钮里的书签可收藏或取消收藏；侧栏「收藏」页汇总所有收藏，点标题直达原条目。</li>"
         : "",
       "<li>阅读位置会按日期记住：重新打开同一期会回到上次读到的位置；超过 3 天未再打开会自动失效、从头开始，标为已读后也会清零。</li>",
@@ -2643,7 +2890,7 @@
       '<div class="page markdown">' +
       "<h1>关于这个日报</h1>" +
       "<p>" + intro + "</p>" +
-      (local
+      (hasWrites
         ? ""
         : '<p class="about-note">只读站点不提供反馈、标签编辑、已读标记与反馈汇总，页面上也不显示这些入口。</p>') +
       "<h2>周报（每周六）</h2>" +
@@ -2692,8 +2939,7 @@
       '<div class="state-actions"><button class="btn" type="button" id="btnRetry">重新加载</button>' +
         '<a class="btn" href="#/archive">全部日报</a></div>'
     );
-    var retry = $("#btnRetry");
-    if (retry) retry.addEventListener("click", function () { route(); });
+    // 重试按钮由 errorStateWidget 通过主区域委托监听处理。
   }
 
   function showEmpty() {
@@ -2716,159 +2962,12 @@
     );
   }
 
-  /* ------------------------------------------------------------ render */
-  async function renderReport(date, force) {
-    var seq = ++state.renderSeq;
-    var cached = state.report && state.report.date === date && Date.now() - state.reportAt < REPORT_TTL;
-    if (!cached || force) showSkeleton();
-    var d;
-    try {
-      d = await loadReport(date, force);
-    } catch (err) {
-      if (seq !== state.renderSeq) return;
-      if (err.notFound) {
-        state.pendingJump = null;
-        setContext("没有这一期", date);
-        document.title = "没有这一期 · AI 日报";
-        showState("没有这一期", esc(cnDate(date)) + " 的日报不存在，可能还没生成。",
-          '<div class="state-actions"><a class="btn" href="#/archive">全部日报</a></div>');
-        renderIssueList();
-        return;
-      }
-      state.pendingJump = null;
-      showError(err);
-      return;
-    }
-    if (seq !== state.renderSeq) return;
-    state.report = d;
-    state.reportAt = Date.now();
-    setRead(d.date, d.read === true, "daily");
-    state.feedback = Array.isArray(d.feedback) ? d.feedback.slice() : [];
-    syncFeedbackMap();
-    state.favorites = Array.isArray(d.favorites) ? d.favorites.slice() : [];
-    syncFavoriteMap();
-
-    document.title = d.title;
-    setContext(d.weekday || "", d.date);
-    els.main.innerHTML = reportHTML(d);
-    renderIssueList();
-    applyTagFilter();
-    if (state.route.item) {
-      requestAnimationFrame(function () {
-        if (!jumpToItemId(state.route.item, false)) toast("这条内容可能已调整，已打开本期日报");
-      });
-    } else {
-      restoreReadingPosition("daily", d.date);
-    }
-    updateProgress();
-
-    var share = $("#btnShare");
-    if (share) share.addEventListener("click", shareCurrent);
-
-    if (state.pendingJump) {
-      var jump = state.pendingJump;
-      state.pendingJump = null;
-      requestAnimationFrame(function () { jumpTo(jump); });
-    }
-  }
-
-  async function renderWeekly(date, force) {
-    var seq = ++state.renderSeq;
-    var cached = state.weekly && state.weekly.date === date && Date.now() - state.weeklyAt < REPORT_TTL;
-    if (!cached || force) showSkeleton();
-    var d;
-    try {
-      d = await loadWeekly(date, force);
-    } catch (err) {
-      if (seq !== state.renderSeq) return;
-      if (err.notFound) {
-        state.pendingJump = null;
-        setContext(cnDate(date) + " · 周报");
-        document.title = "没有这一期周报 · AI 周报";
-        showState("没有这一期周报", esc(cnDate(date)) + " 所在周的周报不存在，可能还没生成。",
-          '<div class="state-actions"><a class="btn" href="#/weeklies">全部周报</a></div>');
-        renderIssueList();
-        return;
-      }
-      state.pendingJump = null;
-      showError(err);
-      return;
-    }
-    if (seq !== state.renderSeq) return;
-    state.weekly = d;
-    state.weeklyAt = Date.now();
-    setRead(d.date, d.read === true, "weekly");
-    state.feedback = Array.isArray(d.feedback) ? d.feedback.slice() : [];
-    syncFeedbackMap();
-    state.favorites = Array.isArray(d.favorites) ? d.favorites.slice() : [];
-    syncFavoriteMap();
-    document.title = d.title;
-    setContext((d.weekLabel || cnDate(d.date)) + " · 周报");
-    els.main.innerHTML = weeklyHTML(d);
-    renderIssueList();
-    applyTagFilter();
-    if (state.route.item) {
-      requestAnimationFrame(function () {
-        if (!jumpToItemId(state.route.item, false)) toast("这条内容可能已调整，已打开本期周报");
-      });
-    } else {
-      restoreReadingPosition("weekly", d.date);
-    }
-    updateProgress();
-
-    var share = $("#btnShare");
-    if (share) share.addEventListener("click", shareCurrent);
-
-    if (state.pendingJump) {
-      var jump = state.pendingJump;
-      state.pendingJump = null;
-      requestAnimationFrame(function () { jumpTo(jump); });
-    }
-  }
-
-  async function renderArchive() {
-    if (!state.reports.length || Date.now() - state.reportsAt > LIST_TTL) {
-      showSkeleton();
-      try { await loadReports(true); } catch (err) { showError(err); return; }
-    }
-    document.title = "全部日报 · AI 日报";
-    setContext("全部日报 · " + state.reports.length + " 期");
-    els.main.innerHTML = archiveHTML();
-    state.archiveFilter = "";
-    renderIssueList();
-    bindArchiveFilter(function () { return archiveListHTML(archiveFiltered()); });
-  }
-
-  async function renderWeeklyArchive() {
-    if (!state.weeklies.length || Date.now() - state.weekliesAt > LIST_TTL) {
-      showSkeleton();
-      try { await loadWeeklies(true); } catch (err) { showError(err); return; }
-    }
-    document.title = "全部周报 · AI 周报";
-    setContext("全部周报 · " + state.weeklies.length + " 期");
-    els.main.innerHTML = weeklyArchiveHTML();
-    state.archiveFilter = "";
-    renderIssueList();
-    bindArchiveFilter(function () { return weeklyArchiveListHTML(weeklyArchiveFiltered()); });
-  }
-
-  function bindArchiveFilter(render) {
-    var input = $("#archiveFilter");
-    if (!input) return;
-    input.addEventListener("input", function () {
-      state.archiveFilter = input.value;
-      var body = $("#archiveBody");
-      if (body) body.innerHTML = render();
-    });
-  }
-
+  /* ------------------------------------------------------------ render helpers */
   async function loadGenerationStatus() {
     var box = $("#genStatus");
     if (!box) return;
     try {
-      var res = await fetch("/api/generation?limit=10", { cache: "no-store" });
-      if (!res.ok) throw new Error("HTTP " + res.status);
-      var data = await res.json();
+      var data = await api.endpoints.getGeneration(10);
       var summary = data.summary || {};
       var rows = data.log || [];
       var head = '<p class="gen-sum">最近 ' + (summary.days || 7) + " 天：成功 " +
@@ -2897,15 +2996,12 @@
     setContext("关于");
     els.main.innerHTML = aboutHTML();
     renderIssueList();
-    if (!STATIC_SITE) loadGenerationStatus();
+    if (api.can("generation")) loadGenerationStatus();
   }
 
   /* ------------------------------------------------------------ favorites page */
   async function loadAllFavorites() {
-    var res = await fetch("/api/favorites", { cache: "no-store" });
-    if (!res.ok) throw new Error("获取收藏失败（" + res.status + "）");
-    var data = await res.json();
-    state.favorites = Array.isArray(data.favorites) ? data.favorites : [];
+    state.favorites = await api.endpoints.getFavorites();
     syncFavoriteMap();
     return state.favorites;
   }
@@ -2966,13 +3062,9 @@
     if (!date || !itemId) return;
     btn.disabled = true;
     try {
-      var res = await fetch("/api/favorites", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ kind: kind, date: date, itemId: itemId, favorite: false })
-      });
-      var data = await res.json().catch(function () { return {}; });
-      if (!res.ok) throw new Error(data.error || "取消收藏失败（" + res.status + "）");
+      await api.endpoints.setFavorite(
+        { kind: kind, date: date, itemId: itemId, favorite: false }, "取消收藏失败"
+      );
       state.favorites = (state.favorites || []).filter(function (f) {
         return !(f && f.kind === kind && f.date === date && f.itemId === itemId);
       });
@@ -2992,43 +3084,27 @@
   }
 
   /* ------------------------------------------------------------ router */
-  async function ensureReports() {
-    if (!state.reports.length || Date.now() - state.reportsAt > LIST_TTL) {
-      await loadReports(true);
-    }
-  }
-
-  async function ensureWeeklies() {
-    if (!state.weeklies.length || Date.now() - state.weekliesAt > LIST_TTL) {
-      await loadWeeklies(true);
-    }
-  }
-
   async function route() {
     var keepSidebar = state.keepSidebarOpen;
     state.keepSidebarOpen = false;
     closeSearch(true);
     if (!keepSidebar) closeSidebar(true);
     var next = parseHash();
-    if (STATIC_SITE && (next.view === "tags" || next.view === "feedback" || next.view === "favorites")) {
+    if ((next.view === "tags" && !api.can("tag-manage")) ||
+        (next.view === "feedback" && !api.can("feedback-page")) ||
+        (next.view === "favorites" && !api.can("favorites"))) {
       next = { view: "report", date: null };
       try { history.replaceState(null, "", "#/"); } catch (e) { /* ignore */ }
     }
     state.route = next;
-    closeTagFilterSheet();
+    tagFilterWidget.close();
     window.scrollTo(0, 0);
     updateProgress();
 
-    if (next.view === "archive") {
+    if (next.view === "archive" || next.view === "weeklies") {
       state.pendingJump = null;
-      state.sidebarScope = "daily";
-      await renderArchive();
-      return;
-    }
-    if (next.view === "weeklies") {
-      state.pendingJump = null;
-      state.sidebarScope = "weekly";
-      await renderWeeklyArchive();
+      state.sidebarScope = next.view === "weeklies" ? "weekly" : "daily";
+      await reports.renderArchive(state.sidebarScope);
       return;
     }
     if (next.view === "tags") {
@@ -3039,7 +3115,7 @@
     if (next.view === "feedback") {
       state.pendingJump = null;
       try {
-        await Promise.all([ensureReports(), ensureWeeklies()]);
+        await Promise.all([reports.ensure("daily"), reports.ensure("weekly")]);
       } catch (err) { /* 侧栏列表加载失败不影响汇总页本身 */ }
       await renderFeedback();
       renderIssueList();
@@ -3055,72 +3131,20 @@
       renderAbout();
       return;
     }
-    if (next.view === "weekly") {
-      state.sidebarScope = "weekly";
-      showSkeleton();
-      try {
-        await ensureWeeklies();
-      } catch (err) {
-        showError(err);
-        return;
-      }
-      var wdate = next.date || (state.weeklies[0] && state.weeklies[0].date);
-      if (!wdate) {
-        showWeeklyEmpty();
-        renderIssueList();
-        return;
-      }
-      if (!next.date) {
-        try { history.replaceState(null, "", "#/weekly/" + wdate); } catch (e) { /* ignore */ }
-        state.route = { view: "weekly", date: wdate };
-      }
-      await renderWeekly(wdate);
-      return;
-    }
-
-    state.sidebarScope = "daily";
-    if (!state.reports.length || Date.now() - state.reportsAt > LIST_TTL) {
-      showSkeleton();
-      try {
-        await loadReports(true);
-      } catch (err) {
-        showError(err);
-        return;
-      }
-    }
-    var date = next.date || (state.reports[0] && state.reports[0].date);
-    if (!date) {
-      showEmpty();
-      return;
-    }
-    if (!next.date) {
-      try { history.replaceState(null, "", "#/date/" + date); } catch (e) { /* ignore */ }
-      state.route = { view: "report", date: date };
-    }
-    await renderReport(date);
+    await reports.openDoc(next.view === "weekly" ? "weekly" : "daily", next);
   }
 
   async function refreshAll() {
     if (els.btnRefresh) els.btnRefresh.disabled = true;
     try {
-      await Promise.all([loadReports(true), loadWeeklies(true)]);
+      await Promise.all([reports.list("daily", true), reports.list("weekly", true)]);
       renderIssueList();
-      if (state.route.view === "report") {
-        var date = state.route.date || (state.report && state.report.date);
-        if (date) {
-          state.reportAt = 0;
-          await renderReport(date, true);
-        }
-      } else if (state.route.view === "weekly") {
-        var wdate = state.route.date || (state.weekly && state.weekly.date);
-        if (wdate) {
-          state.weeklyAt = 0;
-          await renderWeekly(wdate, true);
-        }
-      } else if (state.route.view === "archive") {
-        await renderArchive();
-      } else if (state.route.view === "weeklies") {
-        await renderWeeklyArchive();
+      var docKind = state.route.view === "weekly" ? "weekly"
+        : (state.route.view === "report" ? "daily" : null);
+      if (docKind) {
+        await reports.refresh(docKind);
+      } else if (state.route.view === "archive" || state.route.view === "weeklies") {
+        await reports.renderArchive(state.route.view === "weeklies" ? "weekly" : "daily");
       } else if (state.route.view === "feedback") {
         state.feedbackSummaryAt = 0;
         await loadFeedbackSummary(true);
@@ -3178,46 +3202,57 @@
     els.btnSidebar.setAttribute("aria-expanded", stored === "0" ? "false" : "true");
   }
 
-  /* 手机端在任意页面右滑打开侧边栏（等价于左上角菜单按钮），打开后左滑收起。 */
-  function canSwipeOpenSidebar() {
-    if (!isMobile()) return false;
-    if (els.layout.classList.contains("sidebar-open")) return false;
-    if (!els.searchModal.hidden || document.body.classList.contains("tf-sheet-open")) return false;
-    return true;
-  }
-
-  function onReportTouchStart(e) {
-    state.sidebarSwipe = null;
-    if (!isMobile() || e.touches.length !== 1) return;
-    if (!els.searchModal.hidden || document.body.classList.contains("tf-sheet-open")) return;
-    var target = e.target;
-    if (target && target.closest &&
-        target.closest("input, textarea, select, [contenteditable='true']")) return;
-    var t = e.touches[0];
-    if (els.layout.classList.contains("sidebar-open")) {
-      state.sidebarSwipe = { x: t.clientX, y: t.clientY, action: "close" };
-      return;
+  /* ------------------------------------------------------------ sidebar gestures */
+  // 手机端在任意页面右滑打开侧边栏（等价于左上角菜单按钮），打开后左滑收起。
+  // 手势模块独立 attach document 触摸监听，与主区域点击分派解耦。
+  var sidebarGestures = (function () {
+    function canOpen() {
+      if (!isMobile()) return false;
+      if (els.layout.classList.contains("sidebar-open")) return false;
+      if (!els.searchModal.hidden || document.body.classList.contains("tf-sheet-open")) return false;
+      return true;
     }
-    if (!canSwipeOpenSidebar()) return;
-    state.sidebarSwipe = { x: t.clientX, y: t.clientY, action: "open" };
-  }
-
-  function onReportTouchEnd(e) {
-    var start = state.sidebarSwipe;
-    state.sidebarSwipe = null;
-    if (!start || !e.changedTouches || !e.changedTouches.length) return;
-    if (!isMobile()) return;
-    if (!els.searchModal.hidden || document.body.classList.contains("tf-sheet-open")) return;
-    var t = e.changedTouches[0];
-    var dx = t.clientX - start.x;
-    var dy = t.clientY - start.y;
-    if (Math.abs(dx) < Math.abs(dy) * 1.5) return;
-    if (start.action === "close") {
-      if (dx <= -60 && els.layout.classList.contains("sidebar-open")) closeSidebar();
-      return;
+    function start(e) {
+      state.sidebarSwipe = null;
+      if (!isMobile() || e.touches.length !== 1) return;
+      if (!els.searchModal.hidden || document.body.classList.contains("tf-sheet-open")) return;
+      var target = e.target;
+      if (target && target.closest &&
+          target.closest("input, textarea, select, [contenteditable='true']")) return;
+      var t = e.touches[0];
+      if (els.layout.classList.contains("sidebar-open")) {
+        state.sidebarSwipe = { x: t.clientX, y: t.clientY, action: "close" };
+        return;
+      }
+      if (!canOpen()) return;
+      state.sidebarSwipe = { x: t.clientX, y: t.clientY, action: "open" };
     }
-    if (dx >= 60 && canSwipeOpenSidebar()) openSidebar();
-  }
+    function end(e) {
+      var startPoint = state.sidebarSwipe;
+      state.sidebarSwipe = null;
+      if (!startPoint || !e.changedTouches || !e.changedTouches.length) return;
+      if (!isMobile()) return;
+      if (!els.searchModal.hidden || document.body.classList.contains("tf-sheet-open")) return;
+      var t = e.changedTouches[0];
+      var dx = t.clientX - startPoint.x;
+      var dy = t.clientY - startPoint.y;
+      if (Math.abs(dx) < Math.abs(dy) * 1.5) return;
+      if (startPoint.action === "close") {
+        if (dx <= -60 && els.layout.classList.contains("sidebar-open")) closeSidebar();
+        return;
+      }
+      if (dx >= 60 && canOpen()) openSidebar();
+    }
+    function cancel() {
+      state.sidebarSwipe = null;
+    }
+    function attach() {
+      document.addEventListener("touchstart", start, { passive: true });
+      document.addEventListener("touchend", end, { passive: true });
+      document.addEventListener("touchcancel", cancel, { passive: true });
+    }
+    return { attach: attach, start: start, end: end, cancel: cancel };
+  })();
 
   /* ------------------------------------------------------------ search */
   function openSearch() {
@@ -3278,11 +3313,9 @@
     var seq = ++state.searchSeq;
     els.searchResults.innerHTML = '<p class="search-empty">检索中…</p>';
     try {
-      var res = await fetch("/api/search?scope=all&q=" + encodeURIComponent(q), { cache: "no-store" });
-      if (!res.ok) throw new Error("搜索失败");
-      var data = await res.json();
+      var results = await api.endpoints.search(q, "all");
       if (seq !== state.searchSeq) return;
-      renderSearchResults(q, data.results || []);
+      renderSearchResults(q, results);
     } catch (err) {
       if (seq !== state.searchSeq) return;
       els.searchResults.innerHTML = '<p class="search-empty">搜索暂时不可用，请稍后再试。</p>';
@@ -3415,9 +3448,9 @@
     var typing = tag === "input" || tag === "textarea" || (e.target && e.target.isContentEditable);
     if (e.key === "Escape") {
       var displaySheet = $("#displaySheet");
-      if (displaySheet && !displaySheet.hidden) { closeDisplaySheet(); return; }
+      if (displaySheet && !displaySheet.hidden) { displaySheetWidget.close(); return; }
       var sheet = $("#tagFilterSheet");
-      if (sheet && !sheet.hidden) { closeTagFilterSheet(); return; }
+      if (sheet && !sheet.hidden) { tagFilterWidget.close(); return; }
       if (!els.searchModal.hidden) { closeSearch(); return; }
       if (els.layout.classList.contains("sidebar-open")) { closeSidebar(); return; }
     }
@@ -3458,10 +3491,7 @@
     if (els.tabWeekly) els.tabWeekly.addEventListener("click", keepSidebarOnTab);
     els.btnSearch.addEventListener("click", openSearch);
     els.btnTheme.addEventListener("click", toggleTheme);
-    if (els.btnDisplay) els.btnDisplay.addEventListener("click", openDisplaySheet);
-    $$("#displaySheet [data-display-close]").forEach(function (el) {
-      el.addEventListener("click", closeDisplaySheet);
-    });
+    displaySheetWidget.attach();
     var alignSeg = $("#alignSeg");
     if (alignSeg) {
       alignSeg.addEventListener("click", function (e) {
@@ -3499,9 +3529,7 @@
       el.addEventListener("click", function () { closeSearch(); });
     });
     window.addEventListener("scroll", onScroll, { passive: true });
-    document.addEventListener("touchstart", onReportTouchStart, { passive: true });
-    document.addEventListener("touchend", onReportTouchEnd, { passive: true });
-    document.addEventListener("touchcancel", function () { state.sidebarSwipe = null; }, { passive: true });
+    sidebarGestures.attach();
     window.addEventListener("resize", function () {
       if (!isMobile()) {
         closeSidebar(true);
@@ -3517,8 +3545,8 @@
       if (document.hidden) return;
       if (state.route.view === "report" && state.report) renderDateChip(state.report.date);
       var tasks = [];
-      if (Date.now() - state.reportsAt > LIST_TTL) tasks.push(loadReports(true));
-      if (Date.now() - state.weekliesAt > LIST_TTL) tasks.push(loadWeeklies(true));
+      if (Date.now() - state.reportsAt > LIST_TTL) tasks.push(reports.list("daily", true));
+      if (Date.now() - state.weekliesAt > LIST_TTL) tasks.push(reports.list("weekly", true));
       if (tasks.length) Promise.all(tasks).then(renderIssueList).catch(function () {});
     });
   }
@@ -3551,15 +3579,15 @@
     initTheme();
     initActionsAlign();
     loadTagFilter();
-    if (STATIC_SITE) {
+    var sidebarLinks = ['<a href="#/archive">全部日报</a>', '<a href="#/weeklies">全部周报</a>'];
+    if (api.can("tag-manage")) sidebarLinks.push('<a href="#/tags">标签</a>');
+    if (api.can("favorites")) sidebarLinks.push('<a href="#/favorites">收藏</a>');
+    if (api.can("feedback-page")) sidebarLinks.push('<a href="#/feedback">反馈</a>');
+    sidebarLinks.push('<a href="#/about">关于</a>');
+    var links = $(".sidebar-links");
+    if (links) links.innerHTML = sidebarLinks.join('<span aria-hidden="true">·</span>');
+    if (!api.can("live-content")) {
       document.documentElement.classList.add("static-site");
-      var links = $(".sidebar-links");
-      if (links) {
-        links.innerHTML =
-          '<a href="#/archive">全部日报</a><span aria-hidden="true">·</span>' +
-          '<a href="#/weeklies">全部周报</a><span aria-hidden="true">·</span>' +
-          '<a href="#/about">关于</a>';
-      }
     }
     initSidebarState();
     bind();
