@@ -5,7 +5,8 @@
  * 而是向 app.js 的 api-client 注册 window.AI_REPORT3_STATIC_ADAPTER。
  * - capabilities 声明静态站支持哪些界面能力（缺的能力由前端隐藏/禁用写操作）；
  * - 方法名与 api-client 的 endpoints 一一对应，内部只做“接口 → 静态文件”的映射；
- *   不复制 server.py 的路由分发与搜索摘要窗口；
+ *   搜索规则（多关键词 / 精确短语 / 排除词 / 筛选 / 排序 / 分页 / 摘要）与
+ *   server.py + search_engine.py 保持一致；
  * - 不支持的操作明确返回 code = "unsupported" 的错误，不再落到 unknown api。
  * “已读/未读”落在当前浏览器的 localStorage。
  */
@@ -98,35 +99,282 @@
     });
   }
 
-  // 摘要是展示层策略：直接使用构建产物里的 snippet（若将来发布脚本写入），
-  // 否则用条目自带的 plain，不在静态适配层复制 server.py 的摘要截取窗口。
-  function search(entries, query, scope) {
-    var needle = String(query || "").trim().toLowerCase();
-    if (!needle) return [];
+  /* ------------------------------------------------------ search engine */
+  var SECTION_LABELS = {
+    domestic: "国内动态",
+    international: "国外动态",
+    hotspots: "热点",
+    headlines: "重磅",
+    trends: "趋势/主线",
+    watchlist: "下周关注",
+    highlights: "速览",
+    sources: "信息源"
+  };
+  var SECTION_ORDER = [
+    "domestic", "international", "hotspots", "headlines",
+    "trends", "watchlist", "highlights", "sources"
+  ];
+
+  function dedupe(items) {
+    var seen = {};
     var out = [];
-    (entries || []).forEach(function (entry) {
-      if (scope === "daily" && entry.source !== "daily") return;
-      if (scope === "weekly" && entry.source !== "weekly") return;
-      var plain = entry.plain || "";
-      if (plain.toLowerCase().indexOf(needle) < 0) return;
-      out.push({
-        date: entry.date,
-        weekday: entry.weekday,
-        kind: entry.kind,
-        title: entry.title,
-        where: entry.where,
-        snippet: entry.snippet || plain,
-        source: entry.source,
-        weekLabel: entry.weekLabel || ""
-      });
+    (items || []).forEach(function (item) {
+      if (item && !seen[item]) {
+        seen[item] = true;
+        out.push(item);
+      }
     });
-    out.sort(function (a, b) {
-      if (a.date !== b.date) return a.date < b.date ? 1 : -1;
-      var aw = a.source === "weekly" ? 1 : 0;
-      var bw = b.source === "weekly" ? 1 : 0;
+    return out;
+  }
+
+  function parseQuery(raw) {
+    var text = String(raw || "");
+    var positive = [];
+    var exclude = [];
+    var i = 0;
+    var n = text.length;
+    while (i < n) {
+      var ch = text[i];
+      if (/\s/.test(ch)) { i++; continue; }
+      var neg = false;
+      if (ch === "-" && i + 1 < n && !/\s/.test(text[i + 1])) {
+        neg = true;
+        i++;
+        ch = text[i];
+      }
+      if (ch === '"' || ch === "\u201c" || ch === "\u201d") {
+        var close = ch === '"' ? '"' : "\u201d";
+        var j = text.indexOf(close, i + 1);
+        if (j < 0) j = n;
+        var val = text.slice(i + 1, j).trim();
+        i = j < n ? j + 1 : n;
+        if (val) (neg ? exclude : positive).push(val);
+        continue;
+      }
+      var k = i;
+      while (k < n && !/\s/.test(text[k]) && text[k] !== '"' &&
+             text[k] !== "\u201c" && text[k] !== "\u201d") {
+        k++;
+      }
+      var word = text.slice(i, k).trim();
+      i = k;
+      if (word) (neg ? exclude : positive).push(word);
+    }
+    return { terms: dedupe(positive), exclude: dedupe(exclude) };
+  }
+
+  function matchRecord(rec, parsed) {
+    var terms = (parsed.terms || []).map(function (t) { return t.toLowerCase(); });
+    if (!terms.length) return null;
+    var tags = (rec.tags || []).map(function (t) { return String(t).toLowerCase(); });
+    var hay = (String(rec.plain || "") + " " + tags.join(" ")).toLowerCase();
+    var excludes = parsed.exclude || [];
+    for (var e = 0; e < excludes.length; e++) {
+      var ex = excludes[e].toLowerCase();
+      if (ex && hay.indexOf(ex) >= 0) return null;
+    }
+    var title = String(rec.title || "").toLowerCase();
+    var score = 0;
+    var hits = 0;
+    for (var t = 0; t < terms.length; t++) {
+      var term = terms[t];
+      var cnt = 0;
+      var at = hay.indexOf(term);
+      while (at >= 0) { cnt++; at = hay.indexOf(term, at + term.length); }
+      if (cnt <= 0) return null;
+      hits += cnt;
+      if (title.indexOf(term) >= 0) score += 10;
+      if (tags.some(function (tag) { return tag.indexOf(term) >= 0; })) score += 5;
+      score += Math.min(cnt, 3);
+    }
+    return { score: score, hits: hits };
+  }
+
+  function makeSnippet(rec, terms) {
+    if (rec.kind === "source") return String(rec.domain || rec.url || "");
+    var plain = String(rec.plain || "");
+    var body = plain;
+    var title = String(rec.title || "");
+    if (title && body.indexOf(title) === 0) {
+      body = body.slice(title.length).replace(/^[\s\u3000：:，,。；;、]+/, "");
+    }
+    var lowTerms = (terms || []).filter(Boolean).map(function (t) { return t.toLowerCase(); });
+    if (!lowTerms.length) {
+      return body.length > 160 ? body.slice(0, 160) + "…" : body;
+    }
+    var lowBody = body.toLowerCase();
+    var positions = [];
+    lowTerms.forEach(function (t) {
+      var pos = lowBody.indexOf(t);
+      if (pos >= 0) positions.push({ term: t, pos: pos, len: t.length });
+    });
+    if (!positions.length) {
+      return body.length > 160 ? body.slice(0, 160) + "…" : body;
+    }
+    var best = null;
+    positions.forEach(function (item) {
+      var start = Math.max(0, item.pos - 36);
+      var end = Math.min(body.length, item.pos + item.len + 84);
+      var seg = lowBody.slice(start, end);
+      var cov = 0;
+      positions.forEach(function (other) { if (seg.indexOf(other.term) >= 0) cov++; });
+      if (!best || cov > best.cov || (cov === best.cov && item.pos < best.pos)) {
+        best = { cov: cov, pos: item.pos, start: start, end: end };
+      }
+    });
+    return (best.start > 0 ? "…" : "") + body.slice(best.start, best.end) +
+      (best.end < body.length ? "…" : "");
+  }
+
+  function buildFacets(records) {
+    var sectionMap = {};
+    var tagCount = {};
+    var sourceCount = {};
+    records.forEach(function (rec) {
+      var sk = String(rec.sectionKind || "");
+      if (sk && !sectionMap[sk]) sectionMap[sk] = SECTION_LABELS[sk] || String(rec.section || sk);
+      (rec.tags || []).forEach(function (tag) {
+        if (tag) tagCount[tag] = (tagCount[tag] || 0) + 1;
+      });
+      if (rec.kind === "source") {
+        var title = String(rec.title || "");
+        var name = title.split(/[：:]/)[0].trim();
+        if (name && name.length <= 30) sourceCount[name] = (sourceCount[name] || 0) + 1;
+      }
+    });
+    var sections = Object.keys(sectionMap).map(function (key) {
+      return { value: key, label: sectionMap[key] };
+    }).sort(function (a, b) {
+      var ai = SECTION_ORDER.indexOf(a.value);
+      var bi = SECTION_ORDER.indexOf(b.value);
+      ai = ai < 0 ? 99 : ai;
+      bi = bi < 0 ? 99 : bi;
+      if (ai !== bi) return ai - bi;
+      return a.label < b.label ? -1 : (a.label > b.label ? 1 : 0);
+    });
+    var tags = Object.keys(tagCount).sort(function (a, b) {
+      if (tagCount[a] !== tagCount[b]) return tagCount[b] - tagCount[a];
+      return a < b ? -1 : (a > b ? 1 : 0);
+    });
+    var sourceNames = Object.keys(sourceCount).sort(function (a, b) {
+      if (sourceCount[a] !== sourceCount[b]) return sourceCount[b] - sourceCount[a];
+      return a < b ? -1 : (a > b ? 1 : 0);
+    }).slice(0, 30);
+    return { sections: sections, tags: tags, sourceNames: sourceNames };
+  }
+
+  function splitList(raw) {
+    if (Array.isArray(raw)) return raw;
+    return String(raw || "").split(",").map(function (s) { return s.trim(); })
+      .filter(Boolean);
+  }
+
+  function flag(raw) {
+    return String(raw || "").trim().toLowerCase() === "1" ||
+      String(raw || "").trim().toLowerCase() === "true";
+  }
+
+  function runSearch(entries, params) {
+    params = params || {};
+    var marks = readState();
+    var records = (entries || []).map(function (entry) {
+      var row = {};
+      for (var field in entry) {
+        if (Object.prototype.hasOwnProperty.call(entry, field)) row[field] = entry[field];
+      }
+      var kind = row.source === "weekly" ? "weekly" : "daily";
+      row.read = !!marks[kind][row.date];
+      row.favorite = false;
+      return row;
+    });
+    var facets = buildFacets(records);
+    var q = String(params.q || "");
+    var scope = params.scope === "daily" || params.scope === "weekly" ? params.scope : "all";
+    if (params.scope === undefined || params.scope === "") scope = "daily";
+    var sections = splitList(params.section);
+    var tags = splitList(params.tags);
+    var dateFrom = String(params.from || "");
+    var dateTo = String(params.to || "");
+    var favorite = flag(params.favorite);
+    var unread = flag(params.unread);
+    var sort = params.sort === "relevance" ? "relevance" : "date";
+    var limit = parseInt(params.limit, 10);
+    if (!isFinite(limit)) limit = 40;
+    limit = Math.max(1, Math.min(limit, 100));
+    var offset = parseInt(params.offset, 10);
+    if (!isFinite(offset)) offset = 0;
+    offset = Math.max(0, offset);
+    var parsed = parseQuery(q);
+    var terms = parsed.terms;
+    var narrowing = !!(terms.length || sections.length || tags.length ||
+      dateFrom || dateTo || favorite || unread);
+    var matched = [];
+    if (narrowing) {
+      records.forEach(function (rec) {
+        if (scope !== "all" && rec.source !== scope) return;
+        if (sections.length && sections.indexOf(String(rec.sectionKind || "")) < 0) return;
+        var dateStr = String(rec.date || "");
+        if (dateFrom && dateStr < dateFrom) return;
+        if (dateTo && dateStr > dateTo) return;
+        if (tags.length) {
+          var recTags = rec.tags || [];
+          for (var t = 0; t < tags.length; t++) {
+            if (recTags.indexOf(tags[t]) < 0) return;
+          }
+        }
+        if (favorite && !rec.favorite) return;
+        if (unread && rec.read) return;
+        var outcome = null;
+        if (terms.length) {
+          outcome = matchRecord(rec, parsed);
+          if (!outcome) return;
+        }
+        matched.push({
+          rec: rec,
+          score: outcome ? outcome.score : 0,
+          hits: outcome ? outcome.hits : 0
+        });
+      });
+    }
+    matched.sort(function (a, b) {
+      if (sort === "relevance" && a.score !== b.score) return b.score - a.score;
+      var ad = String(a.rec.date || "");
+      var bd = String(b.rec.date || "");
+      if (ad !== bd) return ad < bd ? 1 : -1;
+      var aw = a.rec.source === "weekly" ? 1 : 0;
+      var bw = b.rec.source === "weekly" ? 1 : 0;
       return bw - aw;
     });
-    return out.slice(0, 40);
+    var total = matched.length;
+    var page = matched.slice(offset, offset + limit);
+    var results = page.map(function (row) {
+      var out = {};
+      for (var field in row.rec) {
+        if (Object.prototype.hasOwnProperty.call(row.rec, field)) out[field] = row.rec[field];
+      }
+      out.snippet = makeSnippet(row.rec, terms);
+      out.hits = row.hits;
+      if (sort === "relevance") out.score = row.score;
+      return out;
+    });
+    return {
+      ok: true,
+      q: q,
+      scope: scope,
+      count: results.length,
+      total: total,
+      offset: offset,
+      limit: limit,
+      sort: sort,
+      results: results,
+      terms: terms,
+      exclude: parsed.exclude,
+      facets: facets,
+      filters: {
+        sections: sections, tags: tags, from: dateFrom, to: dateTo,
+        favorite: favorite, unread: unread
+      }
+    };
   }
 
   /* ------------------------------------------------------ endpoint methods */
@@ -177,9 +425,9 @@
     return Promise.resolve({ ok: true, date: payload.date, read: read });
   }
 
-  function searchEndpoint(query, scope) {
+  function searchEndpoint(params) {
     return loadIndex().then(function (entries) {
-      return search(entries, query, scope || "daily");
+      return runSearch(entries, params || {});
     });
   }
 
@@ -194,7 +442,8 @@
       "tag-manage": false,
       "feedback-page": false,
       "feedback-delete": false,
-      "generation": false
+      "generation": false,
+      "ai-qa": false
     },
     listReports: listReports,
     listWeeklies: listWeeklies,
@@ -203,6 +452,7 @@
     getTags: getTags,
     setRead: setRead,
     search: searchEndpoint,
+    ask: unsupported,
     addFeedback: unsupported,
     deleteFeedback: unsupported,
     setFavorite: unsupported,

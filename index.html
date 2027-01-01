@@ -11,7 +11,7 @@
 <meta name="theme-color" content="#ffffff" id="metaTheme" />
 <meta name="report-public-base" content="https://halfgod-git.github.io/ai-daily/" />
 <script src="static/prefs.js?v=d0a9b3b524"></script>
-<link rel="stylesheet" href="static/style.css?v=c8d8de83fb" />
+<link rel="stylesheet" href="static/style.css?v=299a749116" />
 <link rel="icon" href="static/favicon.svg?v=2441f477a8" type="image/svg+xml" />
 </head>
 <body>
@@ -85,10 +85,71 @@
     <h2 class="visually-hidden" id="searchTitle">搜索日报</h2>
     <div class="search-field">
       <svg class="search-icon" viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="5"/><path d="m13 13 4 4"/></svg>
-      <input id="searchInput" type="search" placeholder="搜索日报与周报的标题、正文、信息源…" autocomplete="off" spellcheck="false" aria-label="搜索关键词" />
+      <input id="searchInput" type="search" placeholder="搜索标题、正文、信息源；空格多词，-词排除" autocomplete="off" spellcheck="false" aria-label="搜索关键词" />
       <button class="search-close" type="button" data-close-search>ESC</button>
     </div>
-    <div class="search-results" id="searchResults" aria-live="polite"></div>
+    <div class="search-controls">
+      <div class="search-scope-row">
+        <div class="search-seg" id="searchScope" role="group" aria-label="搜索范围">
+          <button type="button" data-scope="all" class="is-on" aria-pressed="true">全部</button>
+          <button type="button" data-scope="daily" aria-pressed="false">日报</button>
+          <button type="button" data-scope="weekly" aria-pressed="false">周报</button>
+          <button type="button" data-scope="current" aria-pressed="false" hidden>本篇</button>
+        </div>
+        <button type="button" class="search-chip-btn" id="searchFilterToggle" aria-expanded="false" aria-controls="searchFilterPanel">筛选<span class="search-filter-count" id="searchFilterCount" hidden></span></button>
+        <button type="button" class="search-chip-btn search-ai-btn" id="searchAskBtn" hidden>AI 问答</button>
+      </div>
+      <div class="search-filter-panel" id="searchFilterPanel" hidden>
+        <div class="search-filter-row" id="sfSectionRow" hidden>
+          <span class="search-filter-label">栏目</span>
+          <div class="search-chips" id="sfSections"></div>
+        </div>
+        <div class="search-filter-row" id="sfTagRow" hidden>
+          <span class="search-filter-label">标签</span>
+          <div class="search-chips" id="sfTags"></div>
+        </div>
+        <div class="search-filter-row" id="sfDateRow">
+          <span class="search-filter-label">时间</span>
+          <div class="search-chips" id="sfDates">
+            <button type="button" class="search-chip is-on" data-range="" aria-pressed="true">不限</button>
+            <button type="button" class="search-chip" data-range="7" aria-pressed="false">近 7 天</button>
+            <button type="button" class="search-chip" data-range="30" aria-pressed="false">近 30 天</button>
+            <button type="button" class="search-chip" data-range="custom" aria-pressed="false">自定义</button>
+          </div>
+        </div>
+        <div class="search-date-range" id="sfCustomDate" hidden>
+          <input type="date" id="sfFrom" aria-label="开始日期" />
+          <span>至</span>
+          <input type="date" id="sfTo" aria-label="结束日期" />
+        </div>
+        <div class="search-filter-row">
+          <span class="search-filter-label">状态</span>
+          <div class="search-chips" id="sfStates">
+            <button type="button" class="search-chip" data-toggle="unread" aria-pressed="false">只看未读</button>
+            <button type="button" class="search-chip" data-toggle="favorite" id="sfFavoriteChip" aria-pressed="false">只看收藏</button>
+          </div>
+        </div>
+        <div class="search-filter-row">
+          <span class="search-filter-label">排序</span>
+          <div class="search-seg compact" id="sfSort" role="group" aria-label="排序">
+            <button type="button" data-sort="date" class="is-on" aria-pressed="true">按日期</button>
+            <button type="button" data-sort="relevance" aria-pressed="false">按相关度</button>
+          </div>
+        </div>
+      </div>
+      <div class="search-meta">
+        <span class="search-count" id="searchCount"></span>
+        <div class="search-seg compact" id="searchView" role="group" aria-label="结果视图">
+          <button type="button" data-view="list" class="is-on" aria-pressed="true">列表</button>
+          <button type="button" data-view="timeline" aria-pressed="false">时间线</button>
+        </div>
+      </div>
+    </div>
+    <div class="search-suggest" id="searchSuggest" hidden></div>
+    <div class="search-results" id="searchResults" aria-live="polite">
+      <div class="search-ai-card" id="searchAiCard" hidden></div>
+      <div id="searchResultList"></div>
+    </div>
   </div>
 </div>
 
@@ -113,7 +174,7 @@
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
-<script src="static/static-api.js?v=6e8130a74d"></script>
-<script src="static/app.js?v=d8296a7779" defer></script>
+<script src="static/static-api.js?v=7403e8a396"></script>
+<script src="static/app.js?v=663c6c0379" defer></script>
 </body>
 </html>

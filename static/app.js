@@ -22,7 +22,7 @@
     var ADAPTER = window.AI_REPORT3_STATIC_ADAPTER || null;
     var CAPABILITY_NAMES = [
       "live-content", "read-state", "item-feedback", "favorites", "suggestions",
-      "tag-edit", "tag-manage", "feedback-page", "feedback-delete", "generation"
+      "tag-edit", "tag-manage", "feedback-page", "feedback-delete", "generation", "ai-qa"
     ];
     var CAPABILITIES = {};
     CAPABILITY_NAMES.forEach(function (name) {
@@ -161,11 +161,23 @@
           errorMessage: "读取生成台账失败", preferServerError: false
         });
       },
-      search: function (query, scope) {
-        return request("/api/search?scope=" + encodeURIComponent(scope || "all") +
-          "&q=" + encodeURIComponent(query || ""), {
+      search: function (params) {
+        params = params || {};
+        var parts = [];
+        Object.keys(params).forEach(function (key) {
+          var value = params[key];
+          if (value === undefined || value === null || value === "") return;
+          if (Array.isArray(value)) value = value.join(",");
+          parts.push(encodeURIComponent(key) + "=" + encodeURIComponent(String(value)));
+        });
+        return request("/api/search?" + parts.join("&"), {
           errorMessage: "搜索失败", preferServerError: false
-        }).then(function (data) { return data.results || []; });
+        });
+      },
+      ask: function (payload) {
+        return request("/api/ask", {
+          method: "POST", body: payload, errorMessage: "AI 问答失败"
+        });
       }
     };
 
@@ -259,9 +271,8 @@
     filter: "",
     archiveFilter: "",
     pendingJump: null,
+    jumpTerms: null,
     listSeq: 0,
-    searchSeq: 0,
-    searchTimer: 0,
     renderSeq: 0,
     tagFilter: { include: [], exclude: [] },
     scrollTimer: 0,
@@ -2869,7 +2880,7 @@
       "<li>右上角切换深浅色；设置保存在本机浏览器。</li>",
       "<li>条目上的「有用 / 不感兴趣 / 收藏 / 分享」按钮默认靠右；点右上角「显示设置」可以改为靠左。设置保存在本机浏览器，日报与周报通用。</li>",
       api.can("item-feedback") || api.can("suggestions")
-        ? "<li>动态与重磅新闻等条目有「有用」和「不感兴趣」两个按钮（「今日速览 / 本周速览」和「值得跟踪的主线」不设按钮）：点赞「有用」会作为正向偏好，让后续多写同类内容；拇指向下表示「不感兴趣」，需填写原因。已反馈的条目点蓝色拇指进入修改表单，表单里的「撤销反馈」需二次确认。文末还能提交整期建议；反馈会用于优化后续日报与周报。</li>"
+        ? "<li>动态与重磅新闻等条目有「有用」和「不感兴趣」两个按钮（「本周速览」和「值得跟踪的主线」不设按钮；2026-12-31 前日报的「今日速览」同样不设）：点赞「有用」会作为正向偏好，让后续多写同类内容；拇指向下表示「不感兴趣」，需填写原因。已反馈的条目点蓝色拇指进入修改表单，表单里的「撤销反馈」需二次确认。文末还能提交整期建议；反馈会用于优化后续日报与周报。</li>"
         : "",
       api.can("tag-edit") || api.can("tag-manage")
         ? "<li>每条要点可加标签：报告生成时整理者会先选预设标签；你在条目上新增的标签会自动进入预设列表。标签建议右侧的 × 可把不合适分类的标签从待选列表移除（也可在「标签管理」里增删、改名、恢复），用户删除的标签不会被整理任务自动加回。</li>"
@@ -2899,7 +2910,7 @@
       "<ol>" +
       "<li>按「锚点 → 关键词矩阵 → 原文 → 补漏」四轮检索，先列候选表，再按来源级别筛选。</li>" +
       "<li>核对事件日期与发布时间，剔除旧闻；行情标注「上一交易日」，二手信源降级为「据报」。</li>" +
-      "<li>按固定版式写成 Markdown：今日速览、国外动态、国内动态、主线观察、信息源。</li>" +
+      "<li>按固定版式写成 Markdown：国外动态、国内动态、主线观察、信息源（2026-12-31 起不再有「今日速览」章节）。</li>" +
       flowLast +
       "</ol>" +
       "<h2>阅读与导航</h2>" +
@@ -3255,77 +3266,726 @@
   })();
 
   /* ------------------------------------------------------------ search */
-  function openSearch() {
-    closeSidebar(true);
-    els.searchModal.hidden = false;
-    syncScrollLock();
-    setTimeout(function () { els.searchInput.focus(); }, 20);
-    if (els.searchInput.value.trim()) doSearch(els.searchInput.value);
-    else renderSearchResults("", []);
+  var SEARCH_HISTORY_KEY = "ai-report3-search-history-v1";
+  var SEARCH_RANGE_DAYS = { "7": 7, "30": 30 };
+  var searchState = {
+    q: "", scope: "all", sections: [], tags: [], range: "", from: "", to: "",
+    favorite: false, unread: false, sort: "date", view: "list",
+    limit: 40, offset: 0, total: 0, results: [], terms: [], facets: null,
+    loading: false, error: "", seq: 0, more: false, timer: 0,
+    ai: null, aiSeq: 0, collapsed: {}, filtersOpen: false, showSuggest: false
+  };
+
+  function pad2(n) { return n < 10 ? "0" + n : "" + n; }
+  function escapeRegExp(s) {
+    return String(s).replace(/[.*+?^$\{()|[\]\\]/g, "\\$&");
   }
-  function closeSearch(immediate) {
-    if (els.searchModal.hidden) return;
-    els.searchModal.hidden = true;
-    syncScrollLock();
-    if (!immediate) els.btnSearch.focus();
-  }
-  function highlightText(text, q) {
+  function highlightTerms(text, terms) {
     var safe = esc(text);
-    if (!q) return safe;
-    var pattern = q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    if (!terms || !terms.length) return safe;
+    var list = terms.filter(function (t) { return t; }).slice()
+      .sort(function (a, b) { return b.length - a.length; });
+    if (!list.length) return safe;
     try {
-      return safe.replace(new RegExp("(" + pattern + ")", "gi"), "<mark>$1</mark>");
+      return safe.replace(new RegExp("(" + list.map(escapeRegExp).join("|") + ")", "gi"), "<mark>$1</mark>");
     } catch (e) {
       return safe;
     }
   }
-  function renderSearchResults(q, results) {
-    if (!q) {
-      els.searchResults.innerHTML = '<p class="search-empty">输入关键词，检索全部历史日报的标题、正文与信息源。</p>';
-      return;
+  function searchTimes() {
+    var out = { from: "", to: "" };
+    if (searchState.range === "custom") {
+      out.from = searchState.from || "";
+      out.to = searchState.to || "";
+    } else if (SEARCH_RANGE_DAYS[searchState.range]) {
+      var d = new Date();
+      d.setDate(d.getDate() - (SEARCH_RANGE_DAYS[searchState.range] - 1));
+      out.from = d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate());
     }
-    if (!results.length) {
-      els.searchResults.innerHTML = '<p class="search-empty">没有找到「' + esc(q) + "」，换一个关键词试试。</p>";
-      return;
-    }
-    els.searchResults.innerHTML = results.map(function (r, i) {
-      var where = r.where ? esc(r.where) : "速览";
-      var weekly = r.source === "weekly";
-      var label = weekly ? (r.weekLabel || r.date) : r.date;
-      return (
-        '<button class="search-result" type="button" data-index="' + i + '">' +
-        '<span class="result-top"><span class="result-date">' + esc(label) + "</span>" +
-        (weekly ? '<span class="result-source">周报</span>' : "") +
-        '<span class="result-where">' + where + "</span></span>" +
-        '<span class="result-title">' + esc(r.title) + "</span>" +
-        '<span class="result-snippet">' + highlightText(r.snippet, q) + "</span>" +
-        "</button>"
-      );
-    }).join("");
-    els.searchResults._results = results;
+    return out;
   }
-  async function doSearch(q) {
+  function currentReportInfo() {
+    if (state.route.view === "weekly" && state.weekly && state.weekly.date) {
+      return { kind: "weekly", date: state.weekly.date };
+    }
+    if (state.route.view === "report" && state.report && state.report.date) {
+      return { kind: "daily", date: state.report.date };
+    }
+    return null;
+  }
+  function searchNarrowing() {
+    return !!(searchState.q || searchState.sections.length || searchState.tags.length ||
+      (searchState.range && searchState.range !== "custom") || searchState.from ||
+      searchState.to || searchState.favorite || searchState.unread ||
+      searchState.scope === "current");
+  }
+  function buildSearchParams(offset) {
+    var times = searchTimes();
+    var scope = searchState.scope;
+    var from = times.from;
+    var to = times.to;
+    if (scope === "current") {
+      var cur = currentReportInfo();
+      if (cur) {
+        scope = cur.kind;
+        from = cur.date;
+        to = cur.date;
+      } else {
+        scope = "all";
+      }
+    }
+    return {
+      q: searchState.q,
+      scope: scope,
+      section: searchState.sections.join(","),
+      tags: searchState.tags.join(","),
+      from: from,
+      to: to,
+      favorite: searchState.favorite ? "1" : "",
+      unread: searchState.unread ? "1" : "",
+      sort: searchState.sort,
+      limit: searchState.limit,
+      offset: offset || 0
+    };
+  }
+  function loadSearchHistory() {
+    try {
+      var raw = localStorage.getItem(SEARCH_HISTORY_KEY);
+      var arr = raw ? JSON.parse(raw) : [];
+      return Array.isArray(arr)
+        ? arr.filter(function (x) { return typeof x === "string" && x; }).slice(0, 10)
+        : [];
+    } catch (e) {
+      return [];
+    }
+  }
+  function saveSearchHistory(q) {
     q = (q || "").trim();
-    if (!q) {
-      renderSearchResults("", []);
+    if (!q) return;
+    var list = loadSearchHistory().filter(function (x) { return x !== q; });
+    list.unshift(q);
+    try { localStorage.setItem(SEARCH_HISTORY_KEY, JSON.stringify(list.slice(0, 10))); } catch (e) { /* ignore */ }
+  }
+  function clearSearchHistory() {
+    try { localStorage.removeItem(SEARCH_HISTORY_KEY); } catch (e) { /* ignore */ }
+  }
+  function activeFilterCount() {
+    return searchState.sections.length + searchState.tags.length +
+      (searchState.favorite ? 1 : 0) + (searchState.unread ? 1 : 0) +
+      (searchState.scope === "current" ? 0 :
+        (((searchState.range && searchState.range !== "custom") ? 1 : 0) +
+         ((searchState.from || searchState.to) ? 1 : 0)));
+  }
+
+  function renderSearchControls() {
+    var scopeEl = $("#searchScope");
+    var curInfo = currentReportInfo();
+    if (searchState.scope === "current" && !curInfo) searchState.scope = "all";
+    if (scopeEl) {
+      $$("button", scopeEl).forEach(function (b) {
+        var isCurrent = b.getAttribute("data-scope") === "current";
+        if (isCurrent) {
+          b.hidden = !curInfo;
+          b.title = curInfo ? "只搜索当前报告（" + curInfo.date + "）" : "";
+          b.setAttribute("aria-label", curInfo ? "只搜索当前报告 " + curInfo.date : "只搜索当前报告");
+        }
+        var on = b.getAttribute("data-scope") === searchState.scope;
+        b.classList.toggle("is-on", on);
+        b.setAttribute("aria-pressed", on ? "true" : "false");
+      });
+    }
+    var toggle = $("#searchFilterToggle");
+    if (toggle) toggle.setAttribute("aria-expanded", searchState.filtersOpen ? "true" : "false");
+    var panel = $("#searchFilterPanel");
+    if (panel) panel.hidden = !searchState.filtersOpen;
+    var count = $("#searchFilterCount");
+    if (count) {
+      var n = activeFilterCount();
+      count.hidden = !n;
+      count.textContent = n ? String(n) : "";
+    }
+    var sortEl = $("#sfSort");
+    if (sortEl) {
+      $$("button", sortEl).forEach(function (b) {
+        var on = b.getAttribute("data-sort") === searchState.sort;
+        b.classList.toggle("is-on", on);
+        b.setAttribute("aria-pressed", on ? "true" : "false");
+      });
+    }
+    var viewEl = $("#searchView");
+    if (viewEl) {
+      $$("button", viewEl).forEach(function (b) {
+        var on = b.getAttribute("data-view") === searchState.view;
+        b.classList.toggle("is-on", on);
+        b.setAttribute("aria-pressed", on ? "true" : "false");
+      });
+    }
+    var askBtn = $("#searchAskBtn");
+    if (askBtn) askBtn.hidden = !api.can("ai-qa");
+  }
+
+  function renderSearchFilters() {
+    var facets = searchState.facets || { sections: [], tags: [] };
+    var secBox = $("#sfSections");
+    var secRow = $("#sfSectionRow");
+    if (secBox) {
+      secBox.innerHTML = (facets.sections || []).map(function (s) {
+        var on = searchState.sections.indexOf(s.value) >= 0;
+        return '<button type="button" class="search-chip' + (on ? " is-on" : "") +
+          '" data-section="' + esc(s.value) + '" aria-pressed="' + (on ? "true" : "false") + '">' +
+          esc(s.label) + "</button>";
+      }).join("");
+    }
+    if (secRow) secRow.hidden = !(facets.sections || []).length;
+    var tagBox = $("#sfTags");
+    var tagRow = $("#sfTagRow");
+    if (tagBox) {
+      tagBox.innerHTML = (facets.tags || []).map(function (tag) {
+        var on = searchState.tags.indexOf(tag) >= 0;
+        return '<button type="button" class="search-chip' + (on ? " is-on" : "") +
+          '" data-tag="' + esc(tag) + '" aria-pressed="' + (on ? "true" : "false") + '">' +
+          esc(tag) + "</button>";
+      }).join("");
+    }
+    if (tagRow) tagRow.hidden = !(facets.tags || []).length;
+    var dateBox = $("#sfDates");
+    var dateRow = $("#sfDateRow");
+    var isCurrentScope = searchState.scope === "current";
+    if (dateRow) dateRow.hidden = isCurrentScope;
+    if (dateBox) {
+      $$("button", dateBox).forEach(function (b) {
+        var on = b.getAttribute("data-range") === searchState.range;
+        b.classList.toggle("is-on", on);
+        b.setAttribute("aria-pressed", on ? "true" : "false");
+      });
+    }
+    var custom = $("#sfCustomDate");
+    if (custom) custom.hidden = isCurrentScope || searchState.range !== "custom";
+    var fromEl = $("#sfFrom");
+    var toEl = $("#sfTo");
+    if (fromEl && document.activeElement !== fromEl) fromEl.value = searchState.from || "";
+    if (toEl && document.activeElement !== toEl) toEl.value = searchState.to || "";
+    var statesBox = $("#sfStates");
+    if (statesBox) {
+      $$("button", statesBox).forEach(function (b) {
+        var key = b.getAttribute("data-toggle");
+        var on = key === "unread" ? searchState.unread : searchState.favorite;
+        b.classList.toggle("is-on", on);
+        b.setAttribute("aria-pressed", on ? "true" : "false");
+      });
+    }
+    var favChip = $("#sfFavoriteChip");
+    if (favChip) favChip.hidden = !api.can("favorites");
+  }
+
+  function renderSearchSuggest() {
+    var box = $("#searchSuggest");
+    if (!box) return;
+    var q = searchState.q.trim().toLowerCase();
+    if (!searchState.showSuggest || !q) {
+      box.hidden = true;
+      box.innerHTML = "";
       return;
     }
-    var seq = ++state.searchSeq;
-    els.searchResults.innerHTML = '<p class="search-empty">检索中…</p>';
-    try {
-      var results = await api.endpoints.search(q, "all");
-      if (seq !== state.searchSeq) return;
-      renderSearchResults(q, results);
-    } catch (err) {
-      if (seq !== state.searchSeq) return;
-      els.searchResults.innerHTML = '<p class="search-empty">搜索暂时不可用，请稍后再试。</p>';
+    var facets = searchState.facets || { tags: [], sourceNames: [] };
+    var items = [];
+    var seen = {};
+    function add(value, kind) {
+      if (!value || seen[value]) return;
+      if (String(value).toLowerCase().indexOf(q) < 0) return;
+      if (String(value).toLowerCase() === q) return;
+      seen[value] = true;
+      items.push({ value: value, kind: kind });
     }
+    loadSearchHistory().forEach(function (h) { add(h, "最近"); });
+    (facets.tags || []).forEach(function (t) { add(t, "标签"); });
+    (facets.sourceNames || []).forEach(function (s) { add(s, "来源"); });
+    items = items.slice(0, 8);
+    if (!items.length) {
+      box.hidden = true;
+      box.innerHTML = "";
+      return;
+    }
+    box.hidden = false;
+    box.innerHTML = '<span class="search-suggest-label">联想</span>' + items.map(function (it) {
+      return '<button type="button" class="search-suggest-item" data-suggest="' + esc(it.value) + '">' +
+        esc(it.value) + "<i>" + esc(it.kind) + "</i></button>";
+    }).join("");
+  }
+
+  function renderSearchHome() {
+    var listEl = $("#searchResultList");
+    if (!listEl) return;
+    var hist = loadSearchHistory();
+    var facets = searchState.facets || { tags: [] };
+    var html = '<div class="search-history">';
+    if (hist.length) {
+      html += '<div class="search-history-head"><h3>最近搜索</h3>' +
+        '<button type="button" class="search-history-clear">清除记录</button></div>' +
+        '<div class="search-history-chips">' + hist.map(function (h) {
+          return '<button type="button" class="search-history-chip" data-history="' + esc(h) + '">' +
+            esc(h) + "</button>";
+        }).join("") + "</div>";
+    }
+    if ((facets.tags || []).length) {
+      html += '<div class="search-history-head"><h3>热门标签（点击按标签筛选）</h3></div>' +
+        '<div class="search-history-chips">' + facets.tags.slice(0, 12).map(function (t) {
+          return '<button type="button" class="search-history-chip" data-quicktag="' + esc(t) + '">' +
+            esc(t) + "</button>";
+        }).join("") + "</div>";
+    }
+    html += '<p class="search-tip">可用空格分隔多个关键词（都要命中）、<code>"精确短语"</code>、' +
+      '<code>-排除词</code>；点「筛选」按栏目、标签、时间、未读收窄结果。</p></div>';
+    listEl.innerHTML = html;
+  }
+
+  function resultHTML(r, index, compactDate) {
+    var weekly = r.source === "weekly";
+    var label = weekly ? (r.weekLabel || r.date) : r.date;
+    var where = r.where ? esc(r.where) : "速览";
+    var favBtn = "";
+    if (api.can("favorites") && r.favoritable && r.itemId) {
+      favBtn = '<button type="button" class="search-fav' + (r.favorite ? " is-on" : "") +
+        '" data-fav="' + index + '" aria-label="' + (r.favorite ? "取消收藏" : "收藏") +
+        '" aria-pressed="' + (r.favorite ? "true" : "false") + '">' +
+        (r.favorite ? "★" : "☆") + "</button>";
+    }
+    var tags = (r.tags || []).slice(0, 3).map(function (t) {
+      return '<span class="result-tag">' + esc(t) + "</span>";
+    }).join("");
+    var hits = (searchState.terms && searchState.terms.length && r.hits)
+      ? '<span class="result-hits">命中 ' + r.hits + " 处</span>"
+      : "";
+    return '<div class="search-result-wrap">' +
+      '<button class="search-result" type="button" data-index="' + index + '">' +
+      '<span class="result-top">' +
+      (compactDate ? "" : '<span class="result-date">' + esc(label) + "</span>") +
+      (weekly ? '<span class="result-source">周报</span>' : "") +
+      '<span class="result-where">' + where + "</span>" + hits +
+      "</span>" +
+      '<span class="result-title">' + highlightTerms(r.title || "", searchState.terms) + "</span>" +
+      '<span class="result-snippet">' + highlightTerms(r.snippet || "", searchState.terms) + "</span>" +
+      (tags ? '<span class="result-tags">' + tags + "</span>" : "") +
+      "</button>" + favBtn + "</div>";
+  }
+
+  function renderSearchTimeline() {
+    var groups = [];
+    var map = {};
+    searchState.results.forEach(function (r, i) {
+      var key = r.date || "";
+      if (!map[key]) {
+        map[key] = { date: r.date || "", weekday: r.weekday || "", items: [] };
+        groups.push(map[key]);
+      }
+      map[key].items.push({ r: r, i: i });
+    });
+    return groups.map(function (g) {
+      var collapsed = !!searchState.collapsed[g.date];
+      var head = '<button type="button" class="search-timeline-head" data-timeline="' + esc(g.date) +
+        '" aria-expanded="' + (collapsed ? "false" : "true") + '">' +
+        '<span class="result-date">' + esc(g.date) + "</span>" +
+        "<span>" + esc(g.weekday || "") + "</span>" +
+        '<span class="search-timeline-count">' + g.items.length + " 条</span>" +
+        '<span class="search-timeline-arrow">' + (collapsed ? "展开 ▸" : "收起 ▾") + "</span></button>";
+      var rows = g.items.map(function (it) { return resultHTML(it.r, it.i, true); }).join("");
+      return '<div class="search-timeline-group' + (collapsed ? " is-collapsed" : "") + '">' +
+        head + '<div class="search-timeline-items">' + rows + "</div></div>";
+    }).join("");
+  }
+
+  function renderSearchResults() {
+    var listEl = $("#searchResultList");
+    if (!listEl) return;
+    var countEl = $("#searchCount");
+    if (searchState.error) {
+      if (countEl) countEl.textContent = "";
+      listEl.innerHTML = '<p class="search-empty">' + esc(searchState.error) + "</p>";
+      return;
+    }
+    if (!searchNarrowing()) {
+      if (countEl) countEl.textContent = "";
+      renderSearchHome();
+      return;
+    }
+    if (searchState.loading && !searchState.results.length) {
+      if (countEl) countEl.textContent = "检索中…";
+      listEl.innerHTML = '<p class="search-empty">检索中…</p>';
+      return;
+    }
+    if (!searchState.results.length) {
+      if (countEl) countEl.textContent = "共 0 条";
+      listEl.innerHTML = '<p class="search-empty">没有找到' +
+        (searchState.q ? "「" + esc(searchState.q) + "」" : "符合条件的内容") +
+        "，换个关键词或放宽筛选试试。</p>";
+      return;
+    }
+    if (countEl) {
+      countEl.textContent = "共 " + searchState.total + " 条" +
+        (searchState.results.length < searchState.total ? " · 已显示 " + searchState.results.length : "") +
+        (searchState.more ? " · 加载中…" : "");
+    }
+    var body = searchState.view === "timeline"
+      ? renderSearchTimeline()
+      : searchState.results.map(function (r, i) { return resultHTML(r, i, false); }).join("");
+    var more = "";
+    if (searchState.results.length < searchState.total) {
+      more = '<button type="button" class="search-more" data-more="1"' +
+        (searchState.more ? " disabled" : "") + ">" +
+        (searchState.more ? "加载中…" : "加载更多（还有 " + (searchState.total - searchState.results.length) + " 条）") +
+        "</button>";
+    }
+    listEl.innerHTML = body + more;
+  }
+
+  function renderAiCard() {
+    var box = $("#searchAiCard");
+    if (!box) return;
+    var ai = searchState.ai;
+    if (!ai) {
+      box.hidden = true;
+      box.innerHTML = "";
+      return;
+    }
+    box.hidden = false;
+    var closeBtn = '<button type="button" class="search-ai-close" data-ai-close="1">关闭</button>';
+    var head = '<div class="search-ai-head"><span class="search-ai-badge">AI 生成</span><span>仅供参考' +
+      (ai.model ? " · " + esc(ai.model) : "") + "</span>" + closeBtn + "</div>";
+    if (ai.loading) {
+      box.innerHTML = head + '<div class="search-ai-hint">AI 正在阅读相关日报…</div>';
+      return;
+    }
+    if (ai.error) {
+      box.innerHTML = head + '<div class="search-ai-hint">' + esc(ai.error) + "</div>";
+      return;
+    }
+    if (ai.configured === false) {
+      box.innerHTML = head + '<div class="search-ai-hint">' +
+        esc(ai.hint || "AI 问答尚未配置。") + "</div>";
+      return;
+    }
+    var sources = (ai.sources || []).map(function (s, i) {
+      var label = s.source === "weekly" ? (s.weekLabel || s.date) : s.date;
+      return '<button type="button" class="search-ai-source" data-ai-source="' + i + '">' +
+        "<b>" + (i + 1) + ". " + esc(s.title || "") + "</b>" +
+        "<span>" + esc(label || "") + " · " + esc(s.where || s.section || "") + "</span></button>";
+    }).join("");
+    box.innerHTML = head +
+      '<div class="search-ai-answer">' + esc(ai.answer || "") + "</div>" +
+      (sources ? '<div class="search-ai-sources">' + sources + "</div>" : "");
+  }
+
+  async function executeSearch(mode) {
+    var seq = ++searchState.seq;
+    var more = mode === "more";
+    searchState.error = "";
+    if (more) {
+      if (searchState.loading || searchState.more) return;
+      searchState.more = true;
+    } else {
+      searchState.results = [];
+      searchState.total = 0;
+      searchState.loading = true;
+      searchState.more = false;
+      searchState.ai = null;
+      searchState.aiSeq++;
+      renderAiCard();
+    }
+    searchState.showSuggest = false;
+    renderSearchResults();
+    renderSearchControls();
+    try {
+      var res = await api.endpoints.search(buildSearchParams(more ? searchState.results.length : 0));
+      if (seq !== searchState.seq) return;
+      searchState.loading = false;
+      searchState.more = false;
+      if (res && res.facets) searchState.facets = res.facets;
+      searchState.terms = (res && res.terms) || [];
+      searchState.total = res && typeof res.total === "number"
+        ? res.total : ((res && res.results) || []).length;
+      var rows = (res && res.results) || [];
+      searchState.results = more ? searchState.results.concat(rows) : rows;
+      renderSearchFilters();
+      renderSearchControls();
+      renderSearchResults();
+      renderSearchSuggest();
+    } catch (err) {
+      if (seq !== searchState.seq) return;
+      searchState.loading = false;
+      searchState.more = false;
+      searchState.error = "搜索暂时不可用，请稍后再试。";
+      renderSearchResults();
+    }
+  }
+
+  function openSearch() {
+    closeSidebar(true);
+    els.searchModal.hidden = false;
+    syncScrollLock();
+    searchState.q = (els.searchInput.value || "").trim();
+    renderSearchControls();
+    renderSearchFilters();
+    renderAiCard();
+    setTimeout(function () { els.searchInput.focus(); }, 20);
+    if (searchState.q || searchNarrowing()) {
+      executeSearch("replace");
+      return;
+    }
+    var seq = ++searchState.seq;
+    searchState.loading = true;
+    renderSearchResults();
+    api.endpoints.search(buildSearchParams(0)).then(function (res) {
+      if (seq !== searchState.seq) return;
+      searchState.loading = false;
+      if (res && res.facets) searchState.facets = res.facets;
+      renderSearchFilters();
+      renderSearchControls();
+      renderSearchResults();
+    }).catch(function () {
+      if (seq !== searchState.seq) return;
+      searchState.loading = false;
+      renderSearchResults();
+    });
+  }
+  function closeSearch(immediate) {
+    if (els.searchModal.hidden) return;
+    var q = (els.searchInput.value || "").trim();
+    if (q) saveSearchHistory(q);
+    els.searchModal.hidden = true;
+    searchState.showSuggest = false;
+    renderSearchSuggest();
+    syncScrollLock();
+    if (!immediate) els.btnSearch.focus();
   }
   function onSearchInput() {
-    clearTimeout(state.searchTimer);
-    state.searchTimer = setTimeout(function () { doSearch(els.searchInput.value); }, 220);
+    searchState.q = (els.searchInput.value || "").trim();
+    searchState.showSuggest = !!searchState.q;
+    clearTimeout(searchState.timer);
+    searchState.timer = setTimeout(function () {
+      if (!searchState.q && !searchNarrowing()) {
+        renderSearchResults();
+        renderSearchSuggest();
+        return;
+      }
+      executeSearch("replace");
+    }, 220);
+    renderSearchSuggest();
+  }
+  function onSearchKeydown(e) {
+    if (e.key !== "Enter") return;
+    e.preventDefault();
+    clearTimeout(searchState.timer);
+    searchState.q = (els.searchInput.value || "").trim();
+    searchState.showSuggest = false;
+    renderSearchSuggest();
+    if (searchState.q) saveSearchHistory(searchState.q);
+    if (searchState.q || searchNarrowing()) executeSearch("replace");
+    else renderSearchResults();
+  }
+  async function runSearchAsk() {
+    var q = (els.searchInput.value || "").trim();
+    if (!q) { toast("先输入一个问题"); return; }
+    searchState.q = q;
+    saveSearchHistory(q);
+    var seq = ++searchState.aiSeq;
+    searchState.ai = { loading: true, question: q };
+    renderAiCard();
+    var payload = { question: q };
+    if (searchState.scope === "current") {
+      var cur = currentReportInfo();
+      if (cur) {
+        payload.kind = cur.kind;
+        payload.date = cur.date;
+      }
+    }
+    try {
+      var res = await api.endpoints.ask(payload);
+      if (seq !== searchState.aiSeq) return;
+      searchState.ai = Object.assign({ loading: false, question: q }, res || {});
+    } catch (err) {
+      if (seq !== searchState.aiSeq) return;
+      searchState.ai = { loading: false, question: q, error: err.message || "AI 问答失败" };
+    }
+    renderAiCard();
+  }
+  async function toggleSearchFavorite(index) {
+    var r = searchState.results[index];
+    if (!r || !r.itemId) return;
+    var next = !r.favorite;
+    try {
+      await api.endpoints.setFavorite({
+        kind: r.source || "daily", date: r.date, itemId: r.itemId, favorite: next
+      });
+      r.favorite = next;
+      renderSearchResults();
+      toast(next ? "已收藏" : "已取消收藏");
+    } catch (err) {
+      toast(err.message || "操作失败");
+    }
+  }
+  function onSearchControlClick(e) {
+    var scopeBtn = e.target.closest("#searchScope [data-scope]");
+    if (scopeBtn) {
+      var scope = scopeBtn.getAttribute("data-scope");
+      if (searchState.scope !== scope) {
+        searchState.scope = scope;
+        executeSearch("replace");
+      }
+      renderSearchControls();
+      return;
+    }
+    if (e.target.closest("#searchFilterToggle")) {
+      searchState.filtersOpen = !searchState.filtersOpen;
+      renderSearchControls();
+      return;
+    }
+    if (e.target.closest("#searchAskBtn")) { runSearchAsk(); return; }
+    var sug = e.target.closest("#searchSuggest [data-suggest]");
+    if (sug) {
+      var val = sug.getAttribute("data-suggest");
+      els.searchInput.value = val;
+      searchState.q = val;
+      searchState.showSuggest = false;
+      saveSearchHistory(val);
+      renderSearchSuggest();
+      executeSearch("replace");
+      return;
+    }
+    var secBtn = e.target.closest("#sfSections [data-section]");
+    if (secBtn) {
+      var sec = secBtn.getAttribute("data-section");
+      var secIdx = searchState.sections.indexOf(sec);
+      if (secIdx >= 0) searchState.sections.splice(secIdx, 1);
+      else searchState.sections = [sec];
+      executeSearch("replace");
+      return;
+    }
+    var tagBtn = e.target.closest("#sfTags [data-tag]");
+    if (tagBtn) {
+      var tag = tagBtn.getAttribute("data-tag");
+      var tagIdx = searchState.tags.indexOf(tag);
+      if (tagIdx >= 0) searchState.tags.splice(tagIdx, 1);
+      else searchState.tags.push(tag);
+      executeSearch("replace");
+      return;
+    }
+    var rangeBtn = e.target.closest("#sfDates [data-range]");
+    if (rangeBtn) {
+      searchState.range = rangeBtn.getAttribute("data-range") || "";
+      if (searchState.range !== "custom") {
+        searchState.from = "";
+        searchState.to = "";
+        executeSearch("replace");
+      } else {
+        renderSearchFilters();
+      }
+      return;
+    }
+    var stateBtn = e.target.closest("#sfStates [data-toggle]");
+    if (stateBtn) {
+      var key = stateBtn.getAttribute("data-toggle");
+      if (key === "unread") searchState.unread = !searchState.unread;
+      else searchState.favorite = !searchState.favorite;
+      executeSearch("replace");
+      return;
+    }
+    var sortBtn = e.target.closest("#sfSort [data-sort]");
+    if (sortBtn) {
+      var sort = sortBtn.getAttribute("data-sort");
+      if (searchState.sort !== sort) {
+        searchState.sort = sort;
+        executeSearch("replace");
+      }
+      return;
+    }
+    var viewBtn = e.target.closest("#searchView [data-view]");
+    if (viewBtn) {
+      var view = viewBtn.getAttribute("data-view");
+      if (searchState.view !== view) {
+        searchState.view = view;
+        searchState.collapsed = {};
+        renderSearchControls();
+        renderSearchResults();
+      }
+    }
+  }
+  function onSearchResultsClick(e) {
+    var more = e.target.closest("[data-more]");
+    if (more) { executeSearch("more"); return; }
+    var fav = e.target.closest("[data-fav]");
+    if (fav) {
+      e.preventDefault();
+      e.stopPropagation();
+      toggleSearchFavorite(Number(fav.getAttribute("data-fav")));
+      return;
+    }
+    var tl = e.target.closest("[data-timeline]");
+    if (tl) {
+      var d = tl.getAttribute("data-timeline");
+      searchState.collapsed[d] = !searchState.collapsed[d];
+      renderSearchResults();
+      return;
+    }
+    var aiSrc = e.target.closest("[data-ai-source]");
+    if (aiSrc) {
+      var srcs = (searchState.ai && searchState.ai.sources) || [];
+      var src = srcs[Number(aiSrc.getAttribute("data-ai-source"))];
+      if (src) navigateToResult(src);
+      return;
+    }
+    if (e.target.closest("[data-ai-close]")) {
+      searchState.ai = null;
+      searchState.aiSeq++;
+      renderAiCard();
+      return;
+    }
+    var hist = e.target.closest("[data-history]");
+    if (hist) {
+      var h = hist.getAttribute("data-history");
+      els.searchInput.value = h;
+      searchState.q = h;
+      executeSearch("replace");
+      return;
+    }
+    if (e.target.closest(".search-history-clear")) {
+      clearSearchHistory();
+      renderSearchHome();
+      return;
+    }
+    var quick = e.target.closest("[data-quicktag]");
+    if (quick) {
+      searchState.tags = [quick.getAttribute("data-quicktag")];
+      els.searchInput.value = "";
+      searchState.q = "";
+      executeSearch("replace");
+      return;
+    }
+    var btn = e.target.closest(".search-result");
+    if (btn) {
+      var item = searchState.results[Number(btn.getAttribute("data-index"))];
+      if (item) navigateToResult(item);
+    }
+  }
+  function bindSearchEvents() {
+    els.searchInput.addEventListener("input", onSearchInput);
+    els.searchInput.addEventListener("keydown", onSearchKeydown);
+    var panel = els.searchModal.querySelector(".search-panel");
+    if (panel) panel.addEventListener("click", onSearchControlClick);
+    els.searchResults.addEventListener("click", onSearchResultsClick);
+    var fromEl = $("#sfFrom");
+    var toEl = $("#sfTo");
+    function onRangeInput() {
+      searchState.range = "custom";
+      searchState.from = fromEl ? fromEl.value : "";
+      searchState.to = toEl ? toEl.value : "";
+      if (searchState.from || searchState.to) executeSearch("replace");
+    }
+    if (fromEl) fromEl.addEventListener("change", onRangeInput);
+    if (toEl) toEl.addEventListener("change", onRangeInput);
   }
   function navigateToResult(r) {
+    saveSearchHistory((els.searchInput.value || "").trim());
+    state.jumpTerms = (searchState.terms || []).slice();
     closeSearch();
     var weekly = r.source === "weekly";
     var same = weekly
@@ -3338,36 +3998,103 @@
     state.pendingJump = r;
     location.hash = (weekly ? "#/weekly/" : "#/date/") + r.date;
   }
+  var searchHitTimer = 0;
+  function clearJumpHighlight() {
+    clearTimeout(searchHitTimer);
+    $$(".markdown .search-hit").forEach(function (el) { el.classList.remove("search-hit"); });
+    $$(".markdown mark.search-term").forEach(function (mark) {
+      var parent = mark.parentNode;
+      if (!parent) return;
+      parent.replaceChild(document.createTextNode(mark.textContent || ""), mark);
+      parent.normalize();
+    });
+  }
+  function markSearchTerms(root, terms) {
+    if (!root || !terms || !terms.length) return;
+    var list = terms.filter(function (t) { return t; }).slice()
+      .sort(function (a, b) { return b.length - a.length; });
+    if (!list.length) return;
+    var pattern = new RegExp(list.map(escapeRegExp).join("|"), "gi");
+    var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
+    var nodes = [];
+    var node;
+    while ((node = walker.nextNode())) {
+      var parent = node.parentNode;
+      if (!parent || !node.nodeValue) continue;
+      if (parent.nodeType === 1 && parent.closest("button, .item-actions, .item-tags, .tag-form, script, style")) continue;
+      pattern.lastIndex = 0;
+      if (!pattern.test(node.nodeValue)) continue;
+      nodes.push(node);
+    }
+    nodes.forEach(function (textNode) {
+      var text = textNode.nodeValue;
+      var frag = document.createDocumentFragment();
+      var last = 0;
+      var m;
+      pattern.lastIndex = 0;
+      while ((m = pattern.exec(text))) {
+        if (!m[0]) { pattern.lastIndex++; continue; }
+        if (m.index > last) frag.appendChild(document.createTextNode(text.slice(last, m.index)));
+        var mark = document.createElement("mark");
+        mark.className = "search-term";
+        mark.textContent = m[0];
+        frag.appendChild(mark);
+        last = m.index + m[0].length;
+      }
+      if (last === 0) return;
+      if (last < text.length) frag.appendChild(document.createTextNode(text.slice(last)));
+      textNode.parentNode.replaceChild(frag, textNode);
+    });
+  }
+  function applyJumpHighlight(target, terms) {
+    if (!target) return;
+    clearJumpHighlight();
+    target.classList.remove("search-hit");
+    void target.offsetWidth;
+    target.classList.add("search-hit");
+    markSearchTerms(target, terms || []);
+    searchHitTimer = setTimeout(clearJumpHighlight, 2800);
+  }
   function jumpTo(r) {
     var target = null;
-    if (r.kind === "highlights") {
-      target = $(".markdown h2");
-    } else {
-      var wanted = norm(r.title);
-      var headings = $$(".markdown h3");
-      for (var i = 0; i < headings.length; i++) {
-        var text = norm(headings[i].textContent);
-        if (text.replace(/^\d+\./, "") === wanted || text.indexOf(wanted) >= 0) {
-          target = headings[i];
-          break;
+    if (r.itemId) {
+      var byId = document.getElementById("item-" + r.itemId);
+      if (!byId) {
+        var nodes = $$(".markdown [data-item-id]");
+        for (var k = 0; k < nodes.length; k++) {
+          if (nodes[k].getAttribute("data-item-id") === r.itemId) { byId = nodes[k]; break; }
         }
       }
-      if (!target) {
-        var lis = $$(".markdown ol li, .markdown ul li");
-        for (var j = 0; j < lis.length; j++) {
-          if (norm(lis[j].textContent).indexOf(wanted) >= 0) {
-            target = lis[j];
+      if (byId) target = byId.closest(".item-block") || byId;
+    }
+    if (!target) {
+      if (r.kind === "highlights") {
+        target = $(".markdown h2");
+      } else {
+        var wanted = norm(r.title);
+        var headings = $$(".markdown h3");
+        for (var i = 0; i < headings.length; i++) {
+          var text = norm(headings[i].textContent);
+          if (text.replace(/^\d+\./, "") === wanted || text.indexOf(wanted) >= 0) {
+            target = headings[i];
             break;
+          }
+        }
+        if (!target) {
+          var lis = $$(".markdown ol li, .markdown ul li, .markdown a");
+          for (var j = 0; j < lis.length; j++) {
+            if (norm(lis[j].textContent).indexOf(wanted) >= 0) { target = lis[j]; break; }
           }
         }
       }
     }
     if (!target) return;
-    target.scrollIntoView({ behavior: "smooth", block: "start" });
-    target.classList.add("search-hit");
-    setTimeout(function () { target.classList.remove("search-hit"); }, 2200);
+    var block = target.closest(".item-block") || target;
+    block.scrollIntoView({ behavior: "smooth", block: "start" });
+    var terms = state.jumpTerms || [];
+    state.jumpTerms = null;
+    applyJumpHighlight(block, terms);
   }
-
   // 分享深链落地：按条目 id 找锚点；老数据没有 id 时退回 item-block。
   function jumpToItemId(itemId, smooth) {
     if (!itemId) return false;
@@ -3382,13 +4109,11 @@
       }
     }
     if (!el) return false;
-    // 定位到条目标题本身（h3 / li 都有 scroll-margin-top），避免只把正文顶到导航栏下面。
     el.scrollIntoView({ behavior: smooth ? "smooth" : "auto", block: "start" });
     var target = el.closest(".item-block") || el;
-    target.classList.remove("search-hit");
-    void target.offsetWidth;
-    target.classList.add("search-hit");
-    setTimeout(function () { target.classList.remove("search-hit"); }, 2200);
+    var terms = state.jumpTerms || [];
+    state.jumpTerms = null;
+    applyJumpHighlight(target, terms);
     return true;
   }
 
@@ -3517,14 +4242,7 @@
       renderIssueList();
       els.sidebarFilter.focus();
     });
-    els.searchInput.addEventListener("input", onSearchInput);
-    els.searchResults.addEventListener("click", function (e) {
-      var btn = e.target.closest(".search-result");
-      if (!btn) return;
-      var results = els.searchResults._results || [];
-      var item = results[Number(btn.dataset.index)];
-      if (item) navigateToResult(item);
-    });
+    bindSearchEvents();
     $$("[data-close-search]").forEach(function (el) {
       el.addEventListener("click", function () { closeSearch(); });
     });
